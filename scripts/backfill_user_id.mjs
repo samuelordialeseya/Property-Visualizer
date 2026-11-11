@@ -1,4 +1,4 @@
-﻿import { initializeApp } from "firebase/app";
+import { initializeApp } from "firebase/app";
 import { 
   getFirestore, 
   collection, 
@@ -7,6 +7,8 @@ import {
   doc, 
   collectionGroup 
 } from "firebase/firestore";
+import fs from "fs";
+import path from "path";
 
 // Usage: node scripts/backfill_user_id.mjs <YOUR_FIREBASE_UID>
 const targetUserId = process.argv[2];
@@ -17,20 +19,34 @@ if (!targetUserId) {
   process.exit(1);
 }
 
+// Load .env.local if present in project root
+const envPath = path.resolve(process.cwd(), ".env.local");
+if (fs.existsSync(envPath)) {
+  const lines = fs.readFileSync(envPath, "utf-8").split("\n");
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed && !trimmed.startsWith("#") && trimmed.includes("=")) {
+      const [key, ...valParts] = trimmed.split("=");
+      const val = valParts.join("=").trim().replace(/^["']|["']$/g, "");
+      process.env[key.trim()] = val;
+    }
+  }
+}
+
 const firebaseConfig = {
-  apiKey: "AIzaSyBclwmZ5aKiTMtNEQ_hNJTJZotYyNAzlNs",
-  authDomain: "property-visualizer-b04f3.firebaseapp.com",
-  projectId: "property-visualizer-b04f3",
-  storageBucket: "property-visualizer-b04f3.firebasestorage.app",
-  messagingSenderId: "407467486695",
-  appId: "1:407467486695:web:0abd3305e95dfcf6a0a142"
+  apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
+  authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN,
+  projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
+  storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID,
+  appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID
 };
 
 const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
 
 async function backfill() {
-  console.log(Starting backfill of user_id: ...);
+  console.log("Starting backfill of user_id: " + targetUserId);
 
   let count = 0;
 
@@ -41,7 +57,7 @@ async function backfill() {
     const data = bDoc.data();
     if (!data.user_id) {
       await updateDoc(bDoc.ref, { user_id: targetUserId });
-      console.log(Updated building:  ());
+      console.log(`Updated building: ${bDoc.id}`);
       count++;
     }
   }
@@ -53,7 +69,7 @@ async function backfill() {
     const data = uDoc.data();
     if (!data.user_id) {
       await updateDoc(uDoc.ref, { user_id: targetUserId });
-      console.log(Updated unit:  ());
+      console.log(`Updated unit: ${uDoc.id}`);
       count++;
     }
   }
@@ -65,7 +81,7 @@ async function backfill() {
     const data = sDoc.data();
     if (!data.user_id) {
       await updateDoc(sDoc.ref, { user_id: targetUserId });
-      console.log(Updated staff:  ());
+      console.log(`Updated staff: ${sDoc.id}`);
       count++;
     }
   }
@@ -77,7 +93,7 @@ async function backfill() {
     const data = mDoc.data();
     if (!data.user_id) {
       await updateDoc(mDoc.ref, { user_id: targetUserId });
-      console.log(Updated maintenance ticket: );
+      console.log(`Updated maintenance ticket: ${mDoc.id}`);
       count++;
     }
   }
@@ -89,12 +105,12 @@ async function backfill() {
     const data = eDoc.data();
     if (!data.user_id) {
       await updateDoc(eDoc.ref, { user_id: targetUserId });
-      console.log(Updated errand: );
+      console.log(`Updated errand: ${eDoc.id}`);
       count++;
     }
   }
 
-  console.log(\nBackfill complete! Updated  documents with user_id: );
+  console.log(`\nBackfill complete! Updated ${count} documents with user_id: ${targetUserId}`);
   process.exit(0);
 }
 
