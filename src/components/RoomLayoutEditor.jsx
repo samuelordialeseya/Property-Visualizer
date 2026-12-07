@@ -194,13 +194,15 @@ function EditableRoom({ room, isSelected, rooms, startMoveDrag, startWallDrag, s
 
   // Material & Skinning
   const matRef = useRef();
+  const invalidate = useThree((state) => state.invalidate);
 
   useEffect(() => {
     if (!matRef.current) return;
     const repeatX = Math.max(1, (room.width || 2.6) / 1.6);
     const repeatY = Math.max(1, (room.height || 2.2) / 1.6);
     applyMaterialToRef(matRef.current, room.material_type, room.texture_url, repeatX, repeatY, room.wall_color);
-  }, [room.texture_url, room.material_type, room.width, room.height, room.wall_color, isSelected, isCutaway, elType]);
+    invalidate();
+  }, [room.texture_url, room.material_type, room.width, room.height, room.wall_color, isSelected, isCutaway, elType, invalidate]);
 
   const isDefaultColor = !room.wall_color || room.wall_color === '#4a5a66' || room.wall_color === '#5b6c7d';
   const baseColor = isDefaultColor ? (isSelected ? "#6a7d90" : "#5b6c7d") : room.wall_color;

@@ -84,7 +84,7 @@ const STATUS_CSS = { occupied: '#d98a53', overdue: '#e05c5c', vacant: '#6e8592' 
 
 // ─── Camera Controller for smooth auto-framing ───────────────────────────────
 function CameraController({ selectedUnit, isEditMode, cameraPreset }) {
-  const { camera, size, controls } = useThree();
+  const { camera, size, controls, invalidate } = useThree();
   const targetPos = useMemo(() => new THREE.Vector3(0, 1.4, 0), []);
 
   useEffect(() => {
@@ -100,7 +100,12 @@ function CameraController({ selectedUnit, isEditMode, cameraPreset }) {
       controls.target.set(0, 1.6, 0);
     }
     controls.update();
-  }, [cameraPreset, camera, controls]);
+    invalidate();
+  }, [cameraPreset, camera, controls, invalidate]);
+
+  useEffect(() => {
+    if (selectedUnit && !isEditMode) invalidate();
+  }, [selectedUnit, isEditMode, invalidate]);
 
   useFrame((state, delta) => {
     if (!camera || !controls || !size || size.width <= 0 || size.height <= 0) return;
@@ -116,6 +121,7 @@ function CameraController({ selectedUnit, isEditMode, cameraPreset }) {
       if (controls.target.distanceToSquared(targetPos) > 0.0001) {
         controls.target.lerp(targetPos, 4 * safeDelta);
         controls.update();
+        invalidate();
       }
     }
   });
@@ -2798,6 +2804,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
           ) : (
             <WebGLErrorBoundary onSwitchTo2D={() => setViewMode("2d")}>
               <Canvas
+                frameloop="demand"
                 shadows={false}
                 style={{ background: "#0b0f13", width: "100%", height: "100%" }}
                 dpr={perfProfile.dpr}

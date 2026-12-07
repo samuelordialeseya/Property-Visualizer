@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { invalidate } from "@react-three/fiber";
 
 // Shared texture loader
 let loader = null;
@@ -75,6 +76,8 @@ export function loadPhotoTexture(url, repeatX = 1, repeatY = 1, onLoad = null) {
       loadedTex.repeat.set(repeatX, repeatY);
       loadedTex.needsUpdate = true;
       if (onLoad) onLoad(loadedTex);
+      // Cached textures can be shared by multiple materials or canvases.
+      invalidate();
     },
     undefined,
     (err) => {
