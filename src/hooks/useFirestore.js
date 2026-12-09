@@ -43,6 +43,15 @@ export const uploadFile = async (path, file, { compress = true } = {}) => {
   }
 };
 
+// Uploads a 3D building model (GLB) to Storage. Unlike uploadFile there is no
+// data-URL fallback: models are megabytes and would blow the 1 MB Firestore doc limit,
+// so a failed upload must surface as an error instead of silently degrading.
+export const uploadModelFile = async (path, file) => {
+  const storageRef = ref(storage, path);
+  await uploadBytes(storageRef, file, { contentType: "model/gltf-binary" });
+  return await getDownloadURL(storageRef);
+};
+
 // Standalone document mutation helpers (no snapshot listeners attached)
 export const updateUnitDoc = async (unitRef, data, buildingId, unitId) => {
   let targetRef = unitRef?.ref || unitRef;

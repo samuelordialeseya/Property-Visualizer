@@ -1,5 +1,5 @@
 "use client";
-import React, { useRef, useMemo, useState, useEffect, Component } from "react";
+import React, { useRef, useMemo, useState, useEffect, useCallback, Component, Suspense } from "react";
 import { Canvas, useThree, useFrame } from "@react-three/fiber";
 import { OrbitControls, Edges, Html, Bvh } from "@react-three/drei";
 import * as THREE from "three";
@@ -29,6 +29,7 @@ import {
   BuildingRoofs3D,
 } from "./ArchitecturalSceneElements";
 import Blueprint2DView from "./Blueprint2DView";
+import { RealBuildingShell, RealBuildingPanel, ShellErrorBoundary } from "./RealBuildingModel";
 
 function checkWebGLSupport() {
   if (typeof window === "undefined") return true;
@@ -186,6 +187,7 @@ function UnitHitboxVolume3D({
   isOrbiting,
   isLowPower,
   isCutaway,
+  volumeHidden = false, // "Real building" view: box is invisible but still clickable
 }) {
   const norm = useMemo(() => normalizeSpace(unit), [unit]);
   const unitFloor = norm.floor || 1;
@@ -301,8 +303,16 @@ function UnitHitboxVolume3D({
                   : 0
           }
           transparent
+          // In "Real building" view the box is hidden inside the scanned model; the
+          // active unit glows through the walls (depthTest off) so it's still findable.
+          colorWrite={!volumeHidden || isSelected || isHovered || isFilterHighlighted}
+          depthTest={!(volumeHidden && (isSelected || isHovered || isFilterHighlighted))}
           opacity={
-            isGhosted
+            volumeHidden
+              ? isSelected || isHovered || isFilterHighlighted
+                ? 0.4
+                : 0
+              : isGhosted
               ? 0.05
               : isDimmed
                 ? 0.08
@@ -325,7 +335,7 @@ function UnitHitboxVolume3D({
           polygonOffsetFactor={-1}
           polygonOffsetUnits={-1}
         />
-        {(isSelected || isHovered || isFilterHighlighted) && (
+        {(isSelected || isHovered || isFilterHighlighted) && !volumeHidden && (
           <Edges
             scale={1.005}
             threshold={20}
@@ -335,7 +345,7 @@ function UnitHitboxVolume3D({
       </mesh>
 
       {/* 2. Exterior Mode Base Status Glow Strip (Visible along unit perimeter) */}
-      {!isCutaway && !isGhosted && !isCommonArea && (
+      {!isCutaway && !isGhosted && !isCommonArea && !volumeHidden && (
         <mesh position={[0, 0.08, 0]} raycast={() => null}>
           <boxGeometry args={[norm.width + 0.05, 0.14, norm.depth + 0.05]} />
           <meshStandardMaterial
@@ -597,6 +607,9 @@ function Building({
   siteContext = {},
   buildingAddress = "",
   isEditMode = false,
+  // null = normal generated building; "real" / "xray" = a scanned GLB model is
+  // standing in for the generated walls, roofs and photo facade.
+  shellMode = null,
 }) {
   const floorHeight = Number(building?.architecture?.floor_height) || 2.6;
   const bounds = useMemo(
@@ -634,7 +647,7 @@ function Building({
     return { floorLevels: levels, maxFloor: maxF, floorTopologies: topos };
   }, [units, effectiveArchitecture]);
 
-  const showUnifiedRoof = !cutawayMode && activeFloor === "All";
+  const showUnifiedRoof = !cutawayMode && activeFloor === "All" && !shellMode;
 
   return (
     <Bvh firstHitOnly>
@@ -662,15 +675,17 @@ function Building({
         )}
 
         {/* 3. 4-Side Real Photo Facade Projection Shell (with Auto X-Ray Fade) */}
-        <PhotoFacadeShell
-          bounds={bounds}
-          facadePhotos={facadePhotos}
-          opacity={facadeOpacity}
-          autoXRayActive={
-            autoXRayOnSelect && Boolean(hoveredUnitId || selectedUnitId)
-          }
-          cutawayMode={cutawayMode}
-        />
+        {!shellMode && (
+          <PhotoFacadeShell
+            bounds={bounds}
+            facadePhotos={facadePhotos}
+            opacity={facadeOpacity}
+            autoXRayActive={
+              autoXRayOnSelect && Boolean(hoveredUnitId || selectedUnitId)
+            }
+            cutawayMode={cutawayMode}
+          />
+        )}
 
         {/* 4. Batched Floor-by-Floor BIM Architecture + Interactive Unit Hitboxes */}
         {floorLevels.map((f) => {
@@ -681,22 +696,25 @@ function Building({
           const isGhosted =
             activeFloor !== "All" && f < Number(activeFloor);
           const isFloorCutaway =
-            cutawayMode ||
-            (activeFloor !== "All" && f === Number(activeFloor));
+            !shellMode &&
+            (cutawayMode ||
+              (activeFloor !== "All" && f === Number(activeFloor)));
           const topo = floorTopologies.get(f);
           if (!topo) return null;
 
           return (
             <group key={`bim_floor_${f}`}>
-              <BatchedFloorArchitecture3D
-                topology={topo}
-                floorNumber={f}
-                floorHeight={floorHeight}
-                isCutaway={isFloorCutaway}
-                isGhosted={isGhosted}
-                isLowPower={isLowPower}
-                architecture={effectiveArchitecture}
-              />
+              {!shellMode && (
+                <BatchedFloorArchitecture3D
+                  topology={topo}
+                  floorNumber={f}
+                  floorHeight={floorHeight}
+                  isCutaway={isFloorCutaway}
+                  isGhosted={isGhosted}
+                  isLowPower={isLowPower}
+                  architecture={effectiveArchitecture}
+                />
+              )}
 
               {topo.spaces
                 .filter(
@@ -722,7 +740,9 @@ function Building({
                       activeFloor={activeFloor}
                       searchQuery={searchQuery}
                       statusFilter={statusFilter}
-                      pinMode={pinMode}
+                      // Inside an opaque real model the boxes are hidden, so status
+                      // pins are the main signal; show them all unless turned off.
+                      pinMode={shellMode === "real" && pinMode === "auto" ? "all" : pinMode}
                       hoveredUnitId={hoveredUnitId}
                       onHover={onHover}
                       isEditMode={isEditMode}
@@ -730,6 +750,7 @@ function Building({
                       isOrbiting={isOrbiting}
                       isLowPower={isLowPower}
                       isCutaway={isFloorCutaway}
+                      volumeHidden={shellMode === "real"}
                     />
                   );
                 })}
@@ -1209,6 +1230,67 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
     facadePhotos?.front || facadePhotos?.back || facadePhotos?.left || facadePhotos?.right
   );
 
+  // ── Real Building Model (scanned / architect GLB shown around the units)
+  const [shellView, setShellView] = useState("real"); // "real" | "xray" | "units"
+  const [showShellPanel, setShowShellPanel] = useState(false);
+  const [shellDraft, setShellDraft] = useState(() => building?.shell_model || null);
+  // Load result is keyed by model URL so swapping models never shows stale stats/errors.
+  const [shellStatus, setShellStatus] = useState({ url: null, stats: null, error: false });
+  const [savingShell, setSavingShell] = useState(false);
+
+  // Reset when switching to a different property (adjust-state-on-prop-change pattern).
+  const [shellBuildingId, setShellBuildingId] = useState(building?.id);
+  if (shellBuildingId !== building?.id) {
+    setShellBuildingId(building?.id);
+    setShellDraft(building?.shell_model || null);
+    setShowShellPanel(false);
+    setShellView("real");
+  }
+
+  // While the panel is open, render the unsaved draft so alignment is live.
+  const activeShell = showShellPanel ? shellDraft : building?.shell_model || null;
+  const shellStatusCurrent = shellStatus.url === activeShell?.url;
+  const shellStats = shellStatusCurrent ? shellStatus.stats : null;
+  const shellLoadError = shellStatusCurrent && shellStatus.error;
+  const shellUrl = activeShell?.url || null;
+  const handleShellStats = useCallback(
+    (stats) => setShellStatus({ url: shellUrl, stats, error: false }),
+    [shellUrl]
+  );
+  const handleShellError = useCallback(
+    () => setShellStatus({ url: shellUrl, stats: null, error: true }),
+    [shellUrl]
+  );
+
+  const openShellPanel = () => {
+    setShellDraft(building?.shell_model || null);
+    setShowShellPanel(true);
+    setViewMode("3d");
+    setCutawayMode(false);
+    setShellView("xray"); // see the units inside while lining things up
+  };
+
+  const closeShellPanel = () => {
+    setShowShellPanel(false);
+    setShellDraft(building?.shell_model || null);
+    setShellView("real");
+  };
+
+  const persistShell = async (value) => {
+    setSavingShell(true);
+    try {
+      await onUpdateBuilding?.({ shell_model: value });
+      setShowShellPanel(false);
+      setShellView("real");
+      setSaveToast(true);
+      setTimeout(() => setSaveToast(false), 2500);
+    } catch (err) {
+      console.error("Failed to save real building model:", err);
+    } finally {
+      setSavingShell(false);
+    }
+  };
+
   const [showFirstEntryHint, setShowFirstEntryHint] = useState(false);
   const [navTipDismissed, setNavTipDismissed] = useState(false);
   const [mobileTipDismissed, setMobileTipDismissed] = useState(false);
@@ -1230,6 +1312,21 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
   const [hoveredUnitId, setHoveredUnitId] = useState(null);
   const [studioTab, setStudioTab] = useState("space"); // "space" | "building"
   const [optimisticUnits, setOptimisticUnits] = useState(null);
+
+  const hasShell = Boolean(activeShell?.url) && !shellLoadError;
+  // The real model replaces the generated exterior only in the normal 3D view;
+  // Cutaway, 2D and Studio keep the generated building.
+  const shellMode =
+    hasShell && viewMode === "3d" && !cutawayMode && !editMode && shellView !== "units"
+      ? shellView
+      : null;
+  const shellFloorHeight = Number(building?.architecture?.floor_height) || 2.6;
+  const shellClipHeight =
+    activeFloor !== "All" ? Number(activeFloor) * shellFloorHeight + 0.02 : null;
+  const shellUnitBounds = useMemo(
+    () => computeBuildingBounds(units, shellFloorHeight),
+    [units, shellFloorHeight]
+  );
 
   // Auto-focus the "space" tab when selecting a room in Studio mode
   useEffect(() => {
@@ -1858,6 +1955,47 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                     {Math.round(facadeOpacity * 100)}%
                   </span>
                 </div>
+              )}
+
+              {/* Real Building Model: Real / See-through / Units switch */}
+              {viewMode === "3d" && !cutawayMode && !editMode && hasShell && (
+                <div
+                  role="group"
+                  aria-label="Real building view"
+                  className="flex items-center hud-surface rounded-2xl p-1"
+                >
+                  {[
+                    { key: "real", label: "Real" },
+                    { key: "xray", label: "See-through" },
+                    { key: "units", label: "Units" },
+                  ].map(({ key, label }) => (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-pressed={shellView === key}
+                      onClick={() => setShellView(key)}
+                      className={`press-scale px-2.5 py-1.5 rounded-xl text-[11px] font-bold font-['Manrope'] cursor-pointer ${
+                        shellView === key
+                          ? "bg-[#2270b8] text-white shadow-sm"
+                          : "text-[#8b949e] hover:text-[#f0f6fc] hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {viewMode === "3d" && !editMode && (
+                <button
+                  type="button"
+                  onClick={showShellPanel ? closeShellPanel : openShellPanel}
+                  title="Upload a scanned or architect 3D model of your building"
+                  className="press-scale flex items-center gap-1.5 hud-surface hover:border-[#479de9]/50 text-[#f0f6fc] px-3 py-2 rounded-2xl text-[11.5px] font-bold font-['Manrope'] cursor-pointer"
+                >
+                  <Building2 size={13} className="text-[#479de9]" />
+                  <span className="hidden sm:inline">Real building</span>
+                </button>
               )}
 
               {/* Real Photos & Site Context Modal Trigger */}
@@ -2821,6 +2959,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                 }}
                 onCreated={({ gl }) => {
                   gl.setClearColor(0x0b0f13, 1);
+                  gl.localClippingEnabled = true; // floor isolation on the real building model
                 }}
                 onPointerMissed={() => {
                   if (editMode) {
@@ -2876,6 +3015,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                     siteContext={siteContext}
                     buildingAddress={building?.address || ""}
                     isEditMode={false}
+                    shellMode={shellMode}
                   />
                 ) : (
                   <Building
@@ -2906,6 +3046,23 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                   />
                 )}
 
+                {shellMode && (
+                  <ShellErrorBoundary
+                    url={activeShell.url}
+                    onError={handleShellError}
+                  >
+                    <Suspense fallback={null}>
+                      <RealBuildingShell
+                        url={activeShell.url}
+                        transform={activeShell}
+                        opacity={shellMode === "xray" ? 0.22 : 1}
+                        clipHeight={shellClipHeight}
+                        onStats={handleShellStats}
+                      />
+                    </Suspense>
+                  </ShellErrorBoundary>
+                )}
+
                 <CameraController
                   selectedUnit={
                     editMode
@@ -2933,6 +3090,24 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                 />
               </Canvas>
             </WebGLErrorBoundary>
+          )}
+
+          {showShellPanel && viewMode === "3d" && !editMode && (
+            <RealBuildingPanel
+              building={building}
+              draft={shellDraft}
+              setDraft={setShellDraft}
+              stats={shellStats}
+              loadError={shellLoadError}
+              unitBounds={shellUnitBounds}
+              isSaving={savingShell}
+              onSave={() => persistShell(shellDraft)}
+              onRemove={() => {
+                setShellDraft(null);
+                persistShell(null);
+              }}
+              onClose={closeShellPanel}
+            />
           )}
 
           {/* ── Empty State Callout when 0 rooms created in 3D ── */}
