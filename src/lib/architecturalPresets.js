@@ -776,6 +776,7 @@ export function parseAgentBlueprintJSON(rawJson) {
     "porch",
     "common_area",
     "lobby",
+    "elevator",
   ]);
 
   // First pass: normalize all bounds
@@ -784,9 +785,7 @@ export function parseAgentBlueprintJSON(rawJson) {
       ? item.element_type
       : "unit";
     return normalizeSpace({
-      id: item.id?.startsWith("new-temp-")
-        ? item.id
-        : `new-temp-${ts}-${idx + 1}`,
+      id: `new-temp-${ts}-${idx + 1}`,
       unit_label: String(
         item.unit_label ||
           item.label ||
@@ -826,7 +825,7 @@ export function parseAgentBlueprintJSON(rawJson) {
         ? item.balcony_side
         : "S",
       balcony_depth: Math.max(0.6, Number(item.balcony_depth) || 1.0),
-      tenant: item.tenant || null,
+      tenant: typeof item.tenant?.name === "string" && item.tenant.name.trim() ? item.tenant : null,
     });
   });
 

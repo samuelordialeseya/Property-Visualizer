@@ -2,128 +2,53 @@
  * Pure native browser image compressor using HTML5 Canvas.
  * Zero external dependencies, zero WebAssembly, zero Web Workers.
  * 100% compatible with all mobile browsers (iOS Safari, Chrome, WebViews).
+ *
+ * The long edge stays at 1600px by default so a scanned title or receipt is still readable.
+ * Anything the browser cannot draw (for example HEIC outside Safari) comes back unchanged.
  */
 export async function compressImage(file, opts = {}) {
   if (!file || typeof window === "undefined" || !file.type?.startsWith("image/")) {
     return file;
   }
 
-  const maxDimension = opts.maxWidthOrHeight || 1400;
+  const maxDimension = opts.maxWidthOrHeight || 1600;
   const quality = opts.initialQuality || 0.82;
+  const previewUrl = URL.createObjectURL(file);
 
-  return new Promise((resolve) => {
-    try {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const img = new Image();
-        img.onload = () => {
-          try {
-            let width = img.width;
-            let height = img.height;
+  try {
+    const img = await loadImage(previewUrl);
+    const scale = Math.min(1, maxDimension / Math.max(img.width, img.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
 
-            if (width > height) {
-              if (width > maxDimension) {
-                height = Math.round((height * maxDimension) / width);
-                width = maxDimension;
-              }
-            } else {
-              if (height > maxDimension) {
-                width = Math.round((width * maxDimension) / height);
-                height = maxDimension;
-              }
-            }
+    // JPEG has no transparency: without this, see-through PNGs turn black.
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-            const canvas = document.createElement("canvas");
-            canvas.width = width;
-            canvas.height = height;
-            const ctx = canvas.getContext("2d");
-            if (!ctx) {
-              resolve(file);
-              return;
-            }
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+    // iPad Safari keeps canvas memory around until the size is dropped.
+    canvas.width = canvas.height = 0;
+    if (!blob) return file;
 
-            ctx.drawImage(img, 0, 0, width, height);
-
-            canvas.toBlob(
-              (blob) => {
-                if (!blob) {
-                  resolve(file);
-                  return;
-                }
-                const compressedFile = new File([blob], file.name.replace(/\.[^.]+$/, ".jpg"), {
-                  type: "image/jpeg",
-                  lastModified: Date.now(),
-                });
-                resolve(compressedFile);
-              },
-              "image/jpeg",
-              quality
-            );
-          } catch (err) {
-            console.warn("Canvas compression error, using original:", err);
-            resolve(file);
-          }
-        };
-        img.onerror = () => resolve(file);
-        img.src = event.target?.result;
-      };
-      reader.onerror = () => resolve(file);
-      reader.readAsDataURL(file);
-    } catch (err) {
-      console.warn("FileReader error, using original:", err);
-      resolve(file);
-    }
-  });
+    const baseName = (file.name || "photo").replace(/\.[^.]+$/, "");
+    return new File([blob], `${baseName}.jpg`, { type: "image/jpeg", lastModified: Date.now() });
+  } catch (err) {
+    console.warn("Image could not be resized, keeping the original:", err?.message);
+    return file;
+  } finally {
+    URL.revokeObjectURL(previewUrl);
+  }
 }
 
-/**
- * Converts any File object into a compact base64 data URL.
- * Used as an instant fallback when Firebase Storage is not provisioned or offline.
- */
-export async function fileToDataUrl(file, maxDimension = 400, quality = 0.75) {
-  if (!file || typeof window === "undefined") return null;
-  return new Promise((resolve) => {
-    try {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const img = new Image();
-        img.onload = () => {
-          try {
-            let width = img.width;
-            let height = img.height;
-            if (width > height) {
-              if (width > maxDimension) {
-                height = Math.round((height * maxDimension) / width);
-                width = maxDimension;
-              }
-            } else {
-              if (height > maxDimension) {
-                width = Math.round((width * maxDimension) / height);
-                height = maxDimension;
-              }
-            }
-            const canvas = document.createElement("canvas");
-            canvas.width = width;
-            canvas.height = height;
-            const ctx = canvas.getContext("2d");
-            if (!ctx) {
-              resolve(event.target.result);
-              return;
-            }
-            ctx.drawImage(img, 0, 0, width, height);
-            const dataUrl = canvas.toDataURL("image/jpeg", quality);
-            resolve(dataUrl);
-          } catch {
-            resolve(event.target.result);
-          }
-        };
-        img.onerror = () => resolve(event.target?.result || null);
-        img.src = event.target?.result;
-      };
-      reader.onerror = () => resolve(null);
-      reader.readAsDataURL(file);
-    } catch {
-      resolve(null);
-    }
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("The browser cannot open this image."));
+    img.src = src;
   });
 }

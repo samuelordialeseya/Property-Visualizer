@@ -1,971 +1,594 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useId, useState } from "react";
 import {
   Users, Plus, ChevronRight, X, Check, Trash2,
   Receipt, ArrowDownCircle, ClipboardList, Banknote, User, Edit2, Wrench,
-  Save, Building2, ArrowLeft
+  Building2, ArrowLeft
 } from "lucide-react";
 import {
   useStaff, useStaffErrands,
   addStaffDoc, deleteStaffDoc, updateStaffDoc,
-  addErrandDoc, giveCashAdvance, settleStaffLedger,
-  uploadFile, useMaintenanceTickets
+  addErrandDoc, updateErrandDoc, deleteErrandDoc, giveCashAdvance, settleStaffLedger,
+  useMaintenanceTickets
 } from "@/hooks/useFirestore";
+import { formatPeso, fromCentavos, parseLocalDate, toCentavos, todayLocalISO } from "@/lib/finance";
+import Dialog from "@/components/ui/Dialog";
+import { BUTTON, ICON_BUTTON } from "@/components/ui/buttonStyles";
+import { confirmDialog } from "@/components/ui/ConfirmDialog";
+import { toast } from "@/components/ui/Toast";
+import { CARD_BUTTON, EmptyNote, FormError, FormField, MoneyField, PhotoInput, UploadProgress, useSave, LABEL } from "@/components/unit/parts";
+import { Choices, FileThumb, LoadProblem, TabBar, safeFileName, useUploads } from "@/components/views/tabs/shared";
+import { isAdvance, ledgerSummary } from "@/components/views/tabs/staffLedger";
 
 const ROLES = ["Caretaker", "Maintenance Tech", "Cleaner", "Security", "Admin", "Other"];
 const ROLE_COLORS = {
-  "Caretaker": "bg-blue-100 text-blue-700",
-  "Maintenance Tech": "bg-amber-100 text-amber-700",
-  "Cleaner": "bg-green-100 text-green-700",
-  "Security": "bg-red-100 text-red-700",
-  "Admin": "bg-purple-100 text-purple-700",
-  "Other": "bg-zinc-100 text-zinc-600",
+  "Caretaker": "bg-blue-100 text-blue-800",
+  "Maintenance Tech": "bg-amber-100 text-amber-900",
+  "Cleaner": "bg-green-100 text-green-800",
+  "Security": "bg-red-100 text-red-800",
+  "Admin": "bg-purple-100 text-purple-800",
+  "Other": "bg-zinc-100 text-zinc-700",
 };
 
-function initials(name) {
-  if (!name) return "?";
-  return name.split(" ").map(w => w[0]).join("").toUpperCase().slice(0, 2);
+const PAY_TYPES = [
+  { key: "monthly_salary", label: "Monthly salary" },
+  { key: "per_errand", label: "Paid per task" },
+];
+
+const ENTRY_TYPES = {
+  cash_advance: { icon: <ArrowDownCircle size={16} className="text-green-700" />, label: "Cash advance", color: "text-green-800" },
+  material_expense: { icon: <Receipt size={16} className="text-amber-700" />, label: "Materials", color: "text-amber-900" },
+  errand_fee: { icon: <ClipboardList size={16} className="text-[#2270b8]" />, label: "Labor or errand", color: "text-[#0b3860]" },
+};
+
+const pesos = (value) => fromCentavos(toCentavos(value));
+const firstName = (person) => (person.name || "").trim().split(/\s+/)[0] || "them";
+const isPerTask = (person) => person.pay_type === "per_errand";
+const formatDate = (value) =>
+  parseLocalDate(value)?.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) || "No date";
+
+// The balance shown is always worked out from the entries. This keeps the copy on the staff
+// record right too, and a failure here must not look like the entry itself wasn't saved.
+const syncBalance = (staffId, entries) =>
+  updateStaffDoc(staffId, { petty_cash_balance: ledgerSummary(entries).given })
+    .catch((err) => console.warn("Staff balance copy not updated:", err?.code));
+
+function RoleBadge({ role }) {
+  return <span className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${ROLE_COLORS[role] || ROLE_COLORS.Other}`}>{role || "Staff"}</span>;
 }
 
-function AvatarInitials({ name, size = "md" }) {
+function AvatarInitials({ name }) {
   const colors = ["bg-[#0b3860]", "bg-[#1d4f7c]", "bg-[#2270b8]", "bg-[#183b5e]", "bg-[#1a5f7a]"];
-  const idx = (name || "").charCodeAt(0) % colors.length;
-  const sz = size === "lg" ? "h-12 w-12 text-[16px]" : "h-9 w-9 text-[12px]";
+  const letters = (name || "").trim().split(/\s+/).map((w) => w[0]).join("").toUpperCase().slice(0, 2);
   return (
-    <div className={`${sz} ${colors[idx]} rounded-full flex items-center justify-center font-bold text-white shrink-0 font-['Sora']`}>
-      {initials(name)}
+    <div aria-hidden="true" className={`grid h-10 w-10 shrink-0 place-items-center rounded-full text-[12px] font-bold text-white font-['Sora'] ${colors[(name || "").length % colors.length]}`}>
+      {letters || "?"}
     </div>
   );
 }
 
-function AddStaffModal({ userId, buildingId, buildings, onClose }) {
-  const [name, setName] = useState("");
-  const [role, setRole] = useState("Caretaker");
-  const [phone, setPhone] = useState("");
-  const [payType, setPayType] = useState("monthly_salary");
-  const [salary, setSalary] = useState("");
-  const [assignedProps, setAssignedProps] = useState(buildingId ? [buildingId] : []);
-  const [saving, setSaving] = useState(false);
+function FormButtons({ saving, onClose, label }) {
+  return (
+    <>
+      <button type="button" className={BUTTON.secondary} disabled={saving} onClick={onClose}>Cancel</button>
+      <button type="submit" className={BUTTON.primary} disabled={saving}>{saving ? "Saving…" : label}</button>
+    </>
+  );
+}
 
-  const toggle = (id) => setAssignedProps(p => p.includes(id) ? p.filter(x => x !== id) : [...p, id]);
+// ─── Dialogs ──────────────────────────────────────────────────────────────────
 
-  const handleSave = async (e) => {
-    e.preventDefault();
-    setSaving(true);
-    await addStaffDoc({
-      user_id: userId,
+/** Adds someone, or edits `staff` when given. */
+function StaffForm({ staff, userId, buildingId, buildings = [], onClose }) {
+  const id = useId();
+  const [name, setName] = useState(staff?.name || "");
+  const [role, setRole] = useState(staff?.role || "Caretaker");
+  const [phone, setPhone] = useState(staff?.phone || "");
+  const [payType, setPayType] = useState(staff && isPerTask(staff) ? "per_errand" : "monthly_salary");
+  const [salary, setSalary] = useState(staff?.monthly_salary || "");
+  const [assigned, setAssigned] = useState(staff ? staff.assigned_properties || [] : buildingId ? [buildingId] : []);
+  const { saving, error, run, setError } = useSave();
+
+  const toggle = (bId) => setAssigned((p) => (p.includes(bId) ? p.filter((x) => x !== bId) : [...p, bId]));
+
+  const save = async () => {
+    if (!name.trim()) return setError("Enter a name.");
+    const data = {
       name: name.trim(),
       role,
       phone: phone.trim(),
       pay_type: payType,
-      monthly_salary: payType === "monthly_salary" ? Number(salary) || 0 : 0,
-      assigned_properties: assignedProps,
-    });
-    setSaving(false);
+      monthly_salary: payType === "monthly_salary" ? pesos(salary) : 0,
+      assigned_properties: assigned,
+    };
+    const saved = await run(() => (staff ? updateStaffDoc(staff.id, data) : addStaffDoc({ ...data, user_id: userId })));
+    if (!saved) return;
+    toast(staff ? `${data.name} saved` : `${data.name} added`);
     onClose();
   };
 
   return (
-    <div onClick={(e) => { if (e.target === e.currentTarget) onClose(); }} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-fade-in">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-[480px] max-h-[90vh] overflow-y-auto animate-scale-in my-auto">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-100">
-          <h2 className="text-[16px] font-bold text-zinc-900 font-['Sora']">Add Staff Member</h2>
-          <button onClick={onClose} className="p-1.5 rounded-lg text-zinc-400 hover:bg-zinc-100 transition cursor-pointer"><X size={16} /></button>
+    <Dialog
+      open
+      title={staff ? "Edit staff member" : "Add staff member"}
+      onClose={onClose}
+      onSubmit={save}
+      busy={saving}
+      footer={<FormButtons saving={saving} onClose={onClose} label={staff ? "Save changes" : "Add staff member"} />}
+    >
+      <div className="space-y-4">
+        <FormField id={`${id}-name`} label="Full name" required value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Juan dela Cruz" data-autofocus="" />
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <FormField as="select" id={`${id}-role`} label="Role" value={role} onChange={(e) => setRole(e.target.value)}>
+            {[...new Set([...ROLES, role])].map((r) => <option key={r}>{r}</option>)}
+          </FormField>
+          <FormField id={`${id}-phone`} label="Phone number" type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="0917 123 4567" />
         </div>
-        <form onSubmit={handleSave} className="px-6 py-5 space-y-4">
-          <div>
-            <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Full Name *</label>
-            <input required value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Juan dela Cruz"
-              className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[13px] outline-none focus:border-[#2270b8] transition" />
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Role</label>
-              <select value={role} onChange={e => setRole(e.target.value)}
-                className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[13px] outline-none focus:border-[#2270b8] transition">
-                {ROLES.map(r => <option key={r}>{r}</option>)}
-              </select>
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Phone Number</label>
-              <input value={phone} onChange={e => setPhone(e.target.value)} placeholder="+63 9XX XXX XXXX"
-                className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[13px] outline-none focus:border-[#2270b8] transition" />
-            </div>
-          </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-2">Compensation Structure</label>
-            <div className="flex gap-3">
-              {[["monthly_salary", "Monthly Salary"], ["per_errand", "Per Errand / Task"]].map(([v, l]) => (
-                <button key={v} type="button" onClick={() => setPayType(v)}
-                  className={`flex-1 py-2.5 rounded-xl text-[12px] font-semibold border transition cursor-pointer ${payType === v ? "bg-[#0b3860] text-white border-[#0b3860]" : "border-zinc-200 text-zinc-600 hover:bg-zinc-50"}`}>
-                  {l}
-                </button>
+        <Choices legend="How they are paid" name={`${id}-pay`} value={payType} onChange={setPayType} options={PAY_TYPES} />
+        {payType === "monthly_salary" && (
+          <MoneyField id={`${id}-salary`} label="Monthly salary (₱)" value={salary} onChange={(e) => setSalary(e.target.value)} />
+        )}
+        {buildings.length > 1 && (
+          <fieldset>
+            <legend className={LABEL}>Works at</legend>
+            <div className="max-h-48 overflow-y-auto rounded-xl border border-zinc-200 p-1">
+              {buildings.map((b) => (
+                <label key={b.id} className="flex min-h-[42px] cursor-pointer items-center gap-2.5 rounded-lg px-2.5 hover:bg-zinc-50">
+                  <input type="checkbox" checked={assigned.includes(b.id)} onChange={() => toggle(b.id)} className="h-4 w-4 accent-[#2270b8]" />
+                  <span className="min-w-0 break-words text-[13px] text-zinc-800">{b.name || "Untitled property"}</span>
+                </label>
               ))}
             </div>
-          </div>
-          {payType === "monthly_salary" && (
-            <div>
-              <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Monthly Salary (₱)</label>
-              <input type="number" min="0" value={salary} onChange={e => setSalary(e.target.value)} placeholder="e.g. 12000"
-                className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[13px] outline-none focus:border-[#2270b8] transition" />
-            </div>
-          )}
-          {buildings && buildings.length > 1 && (
-            <div>
-              <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-2">Assigned Properties</label>
-              <div className="space-y-1 max-h-32 overflow-y-auto rounded-xl border border-zinc-200 p-2">
-                {buildings.map(b => (
-                  <label key={b.id} className="flex items-center gap-2 cursor-pointer py-1 px-2 rounded-lg hover:bg-zinc-50">
-                    <input type="checkbox" checked={assignedProps.includes(b.id)} onChange={() => toggle(b.id)} className="accent-[#2270b8]" />
-                    <span className="text-[13px] text-zinc-700">{b.name || "Untitled Building"}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          )}
-          <div className="pt-2 flex gap-3">
-            <button type="button" onClick={onClose} className="rounded-xl border border-zinc-200 px-4 py-2.5 text-[13px] font-semibold text-zinc-600 hover:bg-zinc-100 transition cursor-pointer">Cancel</button>
-            <button type="submit" disabled={saving || !name.trim()}
-              className="flex-1 rounded-xl bg-[#0b3860] py-2.5 text-[13px] font-bold text-white hover:bg-[#154e83] transition disabled:opacity-50 cursor-pointer">
-              {saving ? "Saving…" : "Save Staff Member"}
-            </button>
-          </div>
-        </form>
+            <p className="mt-1 text-[12px] text-zinc-600">With nothing ticked, they are listed at every property.</p>
+          </fieldset>
+        )}
+        <FormError>{error}</FormError>
       </div>
-    </div>
+    </Dialog>
   );
 }
 
-function LogErrandModal({ staff, userId, onClose }) {
+function ExpenseForm({ staff, userId, buildingId, onClose }) {
+  const id = useId();
   const [type, setType] = useState("material_expense");
   const [title, setTitle] = useState("");
   const [amount, setAmount] = useState("");
-  const [date, setDate] = useState(new Date().toISOString().split("T")[0]);
-  const [receiptFile, setReceiptFile] = useState(null);
-  const [saving, setSaving] = useState(false);
+  const [date, setDate] = useState(() => todayLocalISO());
+  const [receipt, setReceipt] = useState(null);
+  const { saving, error, progress, run, setError } = useSave();
+  const { upload, keep } = useUploads();
 
-  const handleSave = async (e) => {
-    e.preventDefault();
-    setSaving(true);
-    let receipt_url = null;
-    if (receiptFile) receipt_url = await uploadFile(`staff/${staff.id}/receipts/${Date.now()}`, receiptFile);
-    await addErrandDoc({ staff_id: staff.id, user_id: userId, type, title: title.trim(), date, amount: Number(amount) || 0, is_paid: false, receipt_url });
-    setSaving(false);
+  const save = async () => {
+    if (!title.trim()) return setError("Say what it was for.");
+    if (pesos(amount) <= 0) return setError("Enter an amount above ₱0.");
+    const saved = await run(async (setProgress) => {
+      let receiptUrl = null;
+      if (receipt) {
+        setProgress(0);
+        receiptUrl = await upload(`buildings/${buildingId}/staff/${staff.id}/${Date.now()}_${safeFileName(receipt.file)}`, receipt.file, { buildingId, onProgress: setProgress });
+      }
+      await addErrandDoc({ staff_id: staff.id, user_id: userId, type, title: title.trim(), date, amount: pesos(amount), is_paid: false, receipt_url: receiptUrl });
+      keep();
+    });
+    if (!saved) return;
+    toast(`${formatPeso(amount)} expense saved`);
     onClose();
   };
 
   return (
-    <div onClick={(e) => { if (e.target === e.currentTarget) onClose(); }} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-fade-in">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-[460px] max-h-[90vh] overflow-y-auto animate-scale-in my-auto">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-100">
-          <h2 className="text-[16px] font-bold text-zinc-900 font-['Sora']">Log Expense / Errand</h2>
-          <button onClick={onClose} className="p-1.5 rounded-lg text-zinc-400 hover:bg-zinc-100 transition cursor-pointer"><X size={16} /></button>
+    <Dialog open title="Log an expense" description={`Something ${firstName(staff)} paid for or did for you.`} onClose={onClose} onSubmit={save} busy={saving} footer={<FormButtons saving={saving} onClose={onClose} label="Save expense" />}>
+      <div className="space-y-4">
+        <Choices
+          legend="Kind of expense"
+          name={`${id}-type`}
+          value={type}
+          onChange={setType}
+          options={[{ key: "material_expense", label: "Materials or items" }, { key: "errand_fee", label: "Labor or errand" }]}
+        />
+        <FormField id={`${id}-title`} label="What was it for?" required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Faucet and light bulbs" data-autofocus="" />
+        <div className="grid grid-cols-2 gap-3">
+          <MoneyField id={`${id}-amount`} label="Amount (₱)" required value={amount} onChange={(e) => setAmount(e.target.value)} />
+          <FormField id={`${id}-date`} label="Date" type="date" required value={date} onChange={(e) => setDate(e.target.value)} />
         </div>
-        <form onSubmit={handleSave} className="px-6 py-5 space-y-4">
-          <div>
-            <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-2">Expense Category</label>
-            <div className="grid grid-cols-3 gap-2">
-              {[
-                ["material_expense", "Materials / Items"],
-                ["errand_fee", "Labor / Service"]
-              ].map(([v, l]) => (
-                <button key={v} type="button" onClick={() => setType(v)}
-                  className={`py-2 px-1 rounded-xl text-[11px] font-semibold border transition text-center ${type === v ? "bg-[#0b3860] text-white border-[#0b3860]" : "border-zinc-200 text-zinc-600 hover:bg-zinc-50"}`}>{l}</button>
-              ))}
-            </div>
-          </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Description *</label>
-            <input required value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. Bought replacement faucet, lightbulbs"
-              className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[13px] outline-none focus:border-[#2270b8] transition" />
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Amount (₱) *</label>
-              <input required type="number" min="0" value={amount} onChange={e => setAmount(e.target.value)} placeholder="0.00"
-                className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[13px] outline-none focus:border-[#2270b8] transition" />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Date</label>
-              <input type="date" value={date} onChange={e => setDate(e.target.value)}
-                className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[13px] outline-none focus:border-[#2270b8] transition" />
-            </div>
-          </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Receipt / Photo</label>
-            <input type="file" accept="image/*" onChange={e => setReceiptFile(e.target.files[0])}
-              className="w-full text-[12px] text-zinc-600 file:mr-2 file:rounded-full file:border-0 file:bg-zinc-200 file:px-2 file:py-1 file:text-[11px] file:font-semibold" />
-          </div>
-          <div className="pt-1 flex gap-3">
-            <button type="button" onClick={onClose} className="rounded-xl border border-zinc-200 px-4 py-2.5 text-[13px] font-semibold text-zinc-600 hover:bg-zinc-50 transition">Cancel</button>
-            <button type="submit" disabled={saving || !title.trim() || !amount}
-              className="flex-1 rounded-xl bg-[#2270b8] py-2.5 text-[13px] font-bold text-white hover:bg-[#3186d6] transition disabled:opacity-50">
-              {saving ? "Saving…" : "Save Entry"}
-            </button>
-          </div>
-        </form>
+        <PhotoInput id={`${id}-receipt`} label="Receipt photo (optional)" value={receipt} onChange={setReceipt} disabled={saving} />
+        <UploadProgress progress={progress} label="Uploading receipt…" />
+        <FormError>{error}</FormError>
       </div>
-    </div>
+    </Dialog>
   );
 }
 
-function EditErrandModal({ errand, staff, onClose }) {
-  const [title, setTitle] = useState(errand.title || "");
-  const [amount, setAmount] = useState(errand.amount || "");
-  const [date, setDate] = useState(errand.date || "");
-  const [saving, setSaving] = useState(false);
+function EditEntryForm({ entry, entries, staff, onClose }) {
+  const id = useId();
+  const [title, setTitle] = useState(entry.title || "");
+  const [amount, setAmount] = useState(entry.amount ?? "");
+  const [date, setDate] = useState(entry.date || "");
+  const { saving, error, run, setError } = useSave();
 
-  const handleSave = async (e) => {
-    e.preventDefault();
-    setSaving(true);
-
-    const newAmount = Number(amount) || 0;
-
-    if (errand.type === "cash_advance" && !errand.is_paid && newAmount !== errand.amount) {
-      const diff = newAmount - errand.amount;
-      const { updateStaffDoc } = await import("@/hooks/useFirestore");
-      await updateStaffDoc(staff.id, { petty_cash_balance: (staff.petty_cash_balance || 0) + diff });
-    }
-
-    const { updateErrandDoc } = await import("@/hooks/useFirestore");
-    await updateErrandDoc(errand.id, { title: title.trim(), amount: newAmount, date });
-
-    setSaving(false);
+  const save = async () => {
+    if (!title.trim()) return setError("Say what it was for.");
+    if (pesos(amount) <= 0) return setError("Enter an amount above ₱0.");
+    const patch = { title: title.trim(), amount: pesos(amount), date };
+    const saved = await run(async () => {
+      await updateErrandDoc(entry.id, patch);
+      await syncBalance(staff.id, entries.map((e) => (e.id === entry.id ? { ...e, ...patch } : e)));
+    });
+    if (!saved) return;
+    toast("Entry saved");
     onClose();
   };
 
   return (
-    <div onClick={(e) => { if (e.target === e.currentTarget) onClose(); }} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-fade-in">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-[400px] max-h-[90vh] overflow-y-auto animate-scale-in my-auto">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-100">
-          <h2 className="text-[16px] font-bold text-zinc-900 font-['Sora']">Edit Transaction</h2>
-          <button onClick={onClose} className="p-1.5 rounded-lg text-zinc-400 hover:bg-zinc-100 transition cursor-pointer"><X size={16} /></button>
+    <Dialog open title={isAdvance(entry) ? "Edit cash advance" : "Edit expense"} onClose={onClose} onSubmit={save} busy={saving} footer={<FormButtons saving={saving} onClose={onClose} label="Save changes" />}>
+      <div className="space-y-4">
+        <FormField id={`${id}-title`} label="What was it for?" required value={title} onChange={(e) => setTitle(e.target.value)} />
+        <div className="grid grid-cols-2 gap-3">
+          <MoneyField id={`${id}-amount`} label="Amount (₱)" required value={amount} onChange={(e) => setAmount(e.target.value)} />
+          <FormField id={`${id}-date`} label="Date" type="date" required value={date} onChange={(e) => setDate(e.target.value)} />
         </div>
-        <form onSubmit={handleSave} className="px-6 py-5 space-y-4">
-          <div>
-            <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Description *</label>
-            <input required value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. Bought replacement faucet"
-              className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[13px] outline-none focus:border-[#2270b8] transition" />
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Amount (₱) *</label>
-              <input required type="number" min="0" value={amount} onChange={e => setAmount(e.target.value)} placeholder="0.00"
-                className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[13px] outline-none focus:border-[#2270b8] transition" />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Date</label>
-              <input type="date" value={date} onChange={e => setDate(e.target.value)}
-                className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[13px] outline-none focus:border-[#2270b8] transition" />
-            </div>
-          </div>
-          <div className="pt-1 flex gap-3">
-            <button type="button" onClick={onClose} className="rounded-xl border border-zinc-200 px-4 py-2.5 text-[13px] font-semibold text-zinc-600 hover:bg-zinc-50 transition cursor-pointer">Cancel</button>
-            <button type="submit" disabled={saving || !title.trim() || !amount}
-              className="flex-1 rounded-xl bg-[#0b3860] py-2.5 text-[13px] font-bold text-white hover:bg-[#154e83] transition disabled:opacity-50 cursor-pointer">
-              {saving ? "Saving…" : "Save Changes"}
-            </button>
-          </div>
-        </form>
+        <FormError>{error}</FormError>
       </div>
-    </div>
+    </Dialog>
   );
 }
 
-function CashAdvanceModal({ staff, userId, onClose }) {
+function CashAdvanceForm({ staff, userId, entries, onClose }) {
+  const id = useId();
   const [amount, setAmount] = useState("");
   const [note, setNote] = useState("");
-  const [saving, setSaving] = useState(false);
+  const { saving, error, run, setError } = useSave();
+  const { net } = ledgerSummary(entries);
 
-  const handleSave = async (e) => {
-    e.preventDefault();
-    setSaving(true);
-    await giveCashAdvance(staff.id, amount, note || `Cash Advance to ${staff.name}`, userId);
-    setSaving(false);
-    onClose();
-  };
-
-  return (
-    <div onClick={(e) => { if (e.target === e.currentTarget) onClose(); }} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4 animate-fade-in">
-      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-[420px] max-h-[90vh] overflow-y-auto animate-scale-in my-auto">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-100">
-          <h2 className="text-[16px] font-bold text-zinc-900 font-['Sora']">Issue Cash Advance / Fund</h2>
-          <button onClick={onClose} className="p-1.5 rounded-lg text-zinc-400 hover:bg-zinc-100 transition cursor-pointer"><X size={16} /></button>
-        </div>
-        <form onSubmit={handleSave} className="px-6 py-5 space-y-4">
-          <div className="rounded-xl bg-[#0b3860]/5 border border-[#0b3860]/10 px-4 py-3 flex items-center gap-3">
-            <AvatarInitials name={staff.name} />
-            <div>
-              <div className="text-[13px] font-bold text-zinc-900">{staff.name}</div>
-              <div className="text-[11px] text-zinc-500">Current Cash on Hand: <span className="font-bold text-[#0b3860]">₱{(staff.petty_cash_balance || 0).toLocaleString()}</span></div>
-            </div>
-          </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Amount to Give (₱) *</label>
-            <input required type="number" min="1" value={amount} onChange={e => setAmount(e.target.value)} placeholder="e.g. 500 or 1000"
-              className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[14px] font-semibold outline-none focus:border-[#2270b8] transition" />
-          </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Note / Purpose (optional)</label>
-            <input value={note} onChange={e => setNote(e.target.value)} placeholder="e.g. For hardware store materials"
-              className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[13px] outline-none focus:border-[#2270b8] transition" />
-          </div>
-          <div className="flex gap-3 pt-1">
-            <button type="button" onClick={onClose} className="rounded-xl border border-zinc-200 px-4 py-2.5 text-[13px] font-semibold text-zinc-600 hover:bg-zinc-50 transition cursor-pointer">Cancel</button>
-            <button type="submit" disabled={saving || !amount}
-              className="flex-1 rounded-xl bg-[#0b3860] py-2.5 text-[13px] font-bold text-white hover:bg-[#154e83] transition disabled:opacity-50 cursor-pointer">
-              {saving ? "Issuing…" : "Issue Cash Advance →"}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
-  );
-}
-
-function StaffLedger({ staff, userId, buildings = [], onClose, maintenanceTickets = [] }) {
-  const { errands, loading } = useStaffErrands(staff.id);
-  const [activeTab, setActiveTab] = useState("ledger"); // "ledger" | "tasks" | "profile"
-  const [showErrand, setShowErrand] = useState(false);
-  const [showAdvance, setShowAdvance] = useState(false);
-  const [editingErrand, setEditingErrand] = useState(null);
-  const [deletingErrandId, setDeletingErrandId] = useState(null);
-  const [settling, setSettling] = useState(false);
-
-  // Profile Edit State
-  const [isEditingProfile, setIsEditingProfile] = useState(false);
-  const [editName, setEditName] = useState(staff.name || "");
-  const [editRole, setEditRole] = useState(staff.role || "Caretaker");
-  const [editPhone, setEditPhone] = useState(staff.phone || "");
-  const [editPayType, setEditPayType] = useState(staff.pay_type || "monthly_salary");
-  const [editSalary, setEditSalary] = useState(staff.monthly_salary || "");
-  const [editProps, setEditProps] = useState(staff.assigned_properties || []);
-  const [savingProfile, setSavingProfile] = useState(false);
-  const [deletingStaff, setDeletingStaff] = useState(false);
-
-  // Reset tab and form state whenever selected staff changes
-  useEffect(() => {
-    setActiveTab("ledger");
-    setIsEditingProfile(false);
-    setEditName(staff.name || "");
-    setEditRole(staff.role || "Caretaker");
-    setEditPhone(staff.phone || "");
-    setEditPayType(staff.pay_type || "monthly_salary");
-    setEditSalary(staff.monthly_salary || "");
-    setEditProps(staff.assigned_properties || []);
-  }, [staff.id]);
-
-  const assignedTickets = maintenanceTickets.filter(t => t.assigned_staff_id === staff.id);
-
-  const handleDeleteErrand = async (errand) => {
-    if (!confirm("Delete this transaction?")) return;
-    setDeletingErrandId(errand.id);
-    if (errand.type === "cash_advance" && !errand.is_paid) {
-      const { updateStaffDoc } = await import("@/hooks/useFirestore");
-      await updateStaffDoc(staff.id, { petty_cash_balance: (staff.petty_cash_balance || 0) - (errand.amount || 0) });
-    }
-    const { deleteErrandDoc } = await import("@/hooks/useFirestore");
-    await deleteErrandDoc(errand.id);
-    setDeletingErrandId(null);
-  };
-
-  const handleSaveProfile = async (e) => {
-    e.preventDefault();
-    if (!editName.trim()) return;
-    setSavingProfile(true);
-    await updateStaffDoc(staff.id, {
-      name: editName.trim(),
-      role: editRole,
-      phone: editPhone.trim(),
-      pay_type: editPayType,
-      monthly_salary: editPayType === "monthly_salary" ? Number(editSalary) || 0 : 0,
-      assigned_properties: editProps,
+  const save = async () => {
+    const given = pesos(amount);
+    if (given <= 0) return setError("Enter an amount above ₱0.");
+    const saved = await run(async () => {
+      await giveCashAdvance(staff.id, given, note.trim() || `Cash advance to ${staff.name}`, userId);
+      await syncBalance(staff.id, [...entries, { type: "cash_advance", amount: given }]);
     });
-    setSavingProfile(false);
-    setIsEditingProfile(false);
-  };
-
-  const handleDeleteStaff = async () => {
-    if (!confirm(`Are you sure you want to remove ${staff.name}? This will permanently remove them from the staff roster.`)) return;
-    setDeletingStaff(true);
-    await deleteStaffDoc(staff.id);
-    setDeletingStaff(false);
+    if (!saved) return;
+    toast(`${formatPeso(given)} cash advance recorded for ${staff.name}`);
     onClose();
   };
 
-  // Only calculate for ACTIVE / UNSETTLED transactions
-  const unsettledErrands = errands.filter(e => !e.is_paid);
-  const totalAdvance = unsettledErrands.filter(e => e.type === "cash_advance").reduce((s, e) => s + (e.amount || 0), 0);
-  const totalReceipts = unsettledErrands.filter(e => e.type === "material_expense" || e.type === "errand_fee").reduce((s, e) => s + (e.amount || 0), 0);
-  const netBalance = totalAdvance - totalReceipts;
-  const unsettledIds = unsettledErrands.map(e => e.id);
+  return (
+    <Dialog
+      open
+      title={`Cash advance for ${staff.name}`}
+      description={net > 0 ? `${firstName(staff)} still has ${formatPeso(net)} of your cash.` : "Cash you hand over now, for purchases or errands."}
+      onClose={onClose}
+      onSubmit={save}
+      busy={saving}
+      size="sm"
+      footer={<FormButtons saving={saving} onClose={onClose} label="Record advance" />}
+    >
+      <div className="space-y-4">
+        <MoneyField id={`${id}-amount`} label="Amount given (₱)" required value={amount} onChange={(e) => setAmount(e.target.value)} data-autofocus="" />
+        <FormField id={`${id}-note`} label="What is it for? (optional)" value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. Paint for the hallway" />
+        <FormError>{error}</FormError>
+      </div>
+    </Dialog>
+  );
+}
 
-  const TYPE_CFG = {
-    cash_advance: { icon: <ArrowDownCircle size={15} className="text-green-600" />, label: "Cash Advance", color: "text-green-700" },
-    material_expense: { icon: <Receipt size={15} className="text-amber-600" />, label: "Materials / Expense", color: "text-amber-700" },
-    errand_fee: { icon: <ClipboardList size={15} className="text-blue-600" />, label: "Labor / Errand Fee", color: "text-blue-700" },
+// ─── One staff member ─────────────────────────────────────────────────────────
+
+function LedgerView({ staff, userId, buildingId, errands, loading, error, retry }) {
+  const [form, setForm] = useState(null); // "advance" | "expense" | the entry being edited
+  const { saving: working, run } = useSave(undefined, { errorToast: true });
+  const { open, given, spent, net } = ledgerSummary(errands);
+  const who = firstName(staff);
+  const close = () => setForm(null);
+
+  // Showing ₱0 while nothing is known would invite recording the same advance twice
+  if (error) return <LoadProblem error={error} retry={retry} />;
+  if (loading) return <div className="py-10 text-center text-[13px] text-zinc-600">Loading entries…</div>;
+
+  const settle = async () => {
+    const outcome = net > 0 ? `${who} gives back ${formatPeso(net)}.` : net < 0 ? `You pay ${who} ${formatPeso(-net)}.` : "Nobody owes anything.";
+    const ok = await confirmDialog({
+      title: `Settle with ${staff.name}?`,
+      message: `${outcome} ${open.length === 1 ? "1 entry is" : `${open.length} entries are`} marked as settled and the balance goes back to ₱0.`,
+      confirmLabel: "Mark as settled",
+    });
+    if (!ok) return;
+    if (await run(() => settleStaffLedger(staff.id, open.map((e) => e.id)))) toast(`Settled with ${staff.name}`);
+  };
+
+  const remove = async (entry) => {
+    const ok = await confirmDialog({
+      title: "Delete this entry?",
+      message: `${entry.title}, ${formatPeso(entry.amount)}.${entry.receipt_url ? " Its receipt will be deleted too." : ""} This can't be undone.`,
+      confirmLabel: "Delete entry",
+      tone: "danger",
+    });
+    if (!ok) return;
+    const done = await run(async () => {
+      await deleteErrandDoc(entry.id);
+      await syncBalance(staff.id, errands.filter((e) => e.id !== entry.id));
+    });
+    if (done) toast("Entry deleted");
   };
 
   return (
-    <div className="flex flex-col h-full min-h-0 overflow-hidden bg-white">
-      {/* Header */}
-      <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 border-b border-zinc-100 shrink-0 bg-white shadow-2xs">
-        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-          <button
-            onClick={onClose}
-            className="md:hidden p-1.5 -ml-1 mr-0.5 rounded-lg text-zinc-500 hover:bg-zinc-100 transition cursor-pointer flex items-center gap-1 text-[12px] font-bold"
-            title="Back to Roster"
-          >
-            <ArrowLeft size={16} />
-            <span className="hidden xs:inline">Roster</span>
+    <div className="space-y-5">
+      <section aria-label="Balance" className="rounded-2xl bg-[#0b3860] p-4 text-white">
+        <dl className="space-y-1.5 text-[13px]">
+          <div className="flex justify-between gap-3">
+            <dt className="text-white/80">You gave {who}</dt>
+            <dd className="font-bold tabular-nums">{formatPeso(given)}</dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="text-white/80">{who} spent</dt>
+            <dd className="font-bold tabular-nums">{formatPeso(spent)}</dd>
+          </div>
+          <div className="flex items-baseline justify-between gap-3 border-t border-white/20 pt-2">
+            <dt className="font-bold">{net > 0 ? `${who} has to give back` : net < 0 ? `You owe ${who}` : "All settled"}</dt>
+            <dd className="text-[20px] font-bold font-['Sora'] tabular-nums">{formatPeso(Math.abs(net))}</dd>
+          </div>
+        </dl>
+        {open.length > 0 && (
+          <button type="button" onClick={settle} disabled={working} className={`${BUTTON.secondary} mt-3 w-full`}>
+            <Check size={16} aria-hidden="true" /> {working ? "Working…" : "Mark as settled"}
           </button>
-          <AvatarInitials name={staff.name} size="md" />
-          <div className="min-w-0">
-            <div className="text-[14px] sm:text-[15px] font-bold text-zinc-900 font-['Sora'] leading-tight truncate">{staff.name}</div>
-            <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${ROLE_COLORS[staff.role] || ROLE_COLORS.Other}`}>{staff.role}</span>
-              {staff.phone && <span className="text-[11px] text-zinc-400">{staff.phone}</span>}
-            </div>
-          </div>
-        </div>
-        <button onClick={onClose} className="p-1.5 rounded-lg text-zinc-400 hover:bg-zinc-100 transition cursor-pointer" title="Close"><X size={16} /></button>
-      </div>
+        )}
+      </section>
 
-      {/* ── Sub-Navigation Tabs ── */}
-      <div className="flex border-b border-zinc-100 px-6 shrink-0 bg-white gap-2">
-        <button
-          type="button"
-          onClick={() => setActiveTab("ledger")}
-          className={`flex items-center gap-1.5 py-2.5 px-3 text-[12px] font-bold border-b-2 transition cursor-pointer ${
-            activeTab === "ledger"
-              ? "border-[#0b3860] text-[#0b3860]"
-              : "border-transparent text-zinc-400 hover:text-zinc-600"
-          }`}
-        >
-          <Receipt size={13} />
-          <span>Ledger</span>
-          {unsettledIds.length > 0 && (
-            <span className="text-[10px] font-bold bg-amber-100 text-amber-800 px-1.5 py-0.2 rounded-full">
-              {unsettledIds.length}
-            </span>
-          )}
+      <div className="flex flex-wrap gap-2">
+        <button type="button" onClick={() => setForm("advance")} className={`${CARD_BUTTON.plain} flex-1`}>
+          <Banknote size={16} aria-hidden="true" /> Cash advance
         </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab("tasks")}
-          className={`flex items-center gap-1.5 py-2.5 px-3 text-[12px] font-bold border-b-2 transition cursor-pointer ${
-            activeTab === "tasks"
-              ? "border-[#0b3860] text-[#0b3860]"
-              : "border-transparent text-zinc-400 hover:text-zinc-600"
-          }`}
-        >
-          <Wrench size={13} />
-          <span>Tasks</span>
-          {assignedTickets.length > 0 && (
-            <span className="text-[10px] font-bold bg-blue-100 text-blue-700 px-1.5 py-0.2 rounded-full">
-              {assignedTickets.length}
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab("profile")}
-          className={`flex items-center gap-1.5 py-2.5 px-3 text-[12px] font-bold border-b-2 transition cursor-pointer ${
-            activeTab === "profile"
-              ? "border-[#0b3860] text-[#0b3860]"
-              : "border-transparent text-zinc-400 hover:text-zinc-600"
-          }`}
-        >
-          <User size={13} />
-          <span>Profile</span>
+        <button type="button" onClick={() => setForm("expense")} className={`${CARD_BUTTON.plain} flex-1`}>
+          <ClipboardList size={16} aria-hidden="true" /> Log expense
         </button>
       </div>
 
-      {/* ── TAB 1: LEDGER ── */}
-      {activeTab === "ledger" && (
-        <div className="flex-1 min-h-0 relative">
-          <div className="pointer-events-none absolute bottom-0 left-0 right-0 h-16 bg-gradient-to-t from-white to-transparent z-10" />
-
-          <div className="h-full overflow-y-auto px-6 py-5 space-y-5 pb-16">
-            {/* ── Balance Summary Card (Blue) ── */}
-            <div className="rounded-xl bg-[#0b3860] px-4 py-3 text-white shadow-sm">
-              <div className="flex items-center justify-between mb-2 border-b border-white/10 pb-1.5">
-                <span className="text-[11px] font-bold text-white/70 font-['Manrope']">Current Cash Balance</span>
-                <span className="text-[10px] font-semibold text-white/40">{unsettledIds.length} pending</span>
-              </div>
-
-              <div className="space-y-1 mb-2 font-['Manrope'] text-[12px]">
-                <div className="flex justify-between">
-                  <span className="text-white/60">You gave {staff.name.split(' ')[0]}:</span>
-                  <span className="font-bold">₱{totalAdvance.toLocaleString()}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-white/60">{staff.name.split(' ')[0]} spent:</span>
-                  <span className="font-bold">₱{totalReceipts.toLocaleString()}</span>
-                </div>
-                <div className="border-t border-white/10 mt-1.5 pt-1.5">
-                  {netBalance > 0 ? (
-                    <div className="flex justify-between items-center text-amber-300">
-                      <span className="font-bold text-[12px]">{staff.name.split(' ')[0]} needs to return:</span>
-                      <span className="font-bold text-[15px] font-['Sora']">₱{Math.abs(netBalance).toLocaleString()}</span>
+      <section aria-label="Entries">
+        <h3 className="mb-2 text-[12px] font-bold uppercase tracking-[0.06em] text-zinc-600">Entries ({errands.length})</h3>
+        {errands.length === 0 ? (
+          <EmptyNote>No expenses or cash advances yet.</EmptyNote>
+        ) : (
+          <ul className="space-y-2.5">
+            {errands.map((e) => {
+              const type = ENTRY_TYPES[e.type] || ENTRY_TYPES.errand_fee;
+              return (
+                <li key={e.id} className={`rounded-xl border p-3.5 ${e.is_paid ? "border-zinc-200 bg-zinc-50" : "border-zinc-200 bg-white shadow-xs"}`}>
+                  <div className="flex items-start gap-3">
+                    <span className="mt-0.5 shrink-0" aria-hidden="true">{type.icon}</span>
+                    <div className="min-w-0 flex-1">
+                      <div className="break-words text-[14px] font-semibold text-zinc-900">{e.title || type.label}</div>
+                      <div className="mt-0.5 text-[12px] text-zinc-600">{formatDate(e.date)} · {type.label}</div>
                     </div>
-                  ) : netBalance < 0 ? (
-                    <div className="flex justify-between items-center text-green-300">
-                      <span className="font-bold text-[12px]">You need to pay {staff.name.split(' ')[0]}:</span>
-                      <span className="font-bold text-[15px] font-['Sora']">₱{Math.abs(netBalance).toLocaleString()}</span>
-                    </div>
-                  ) : (
-                    <div className="flex justify-between items-center text-white/80">
-                      <span className="font-bold text-[12px]">All balanced!</span>
-                      <span className="font-bold text-[15px] font-['Sora']">₱0</span>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <button
-                onClick={async () => { setSettling(true); await settleStaffLedger(staff.id, unsettledIds); setSettling(false); }}
-                disabled={settling || unsettledIds.length === 0}
-                className="w-full py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-bold transition disabled:opacity-40 flex items-center justify-center gap-1.5 cursor-pointer active:scale-[0.98]">
-                <Check size={12} /> {settling ? "Clearing…" : unsettledIds.length === 0 ? "All Settled" : "Mark as Settled"}
-              </button>
-            </div>
-
-            {/* ── Action Buttons ── */}
-            <div className="flex gap-3">
-              <button onClick={() => setShowAdvance(true)}
-                className="flex-1 flex items-center justify-center gap-2 py-2.5 rounded-xl border border-[#2270b8] text-[#2270b8] bg-[#2270b8]/5 hover:bg-[#2270b8]/10 text-[12px] font-bold transition cursor-pointer active:scale-[0.98]">
-                <Banknote size={15} /> Issue Cash Advance
-              </button>
-              <button onClick={() => setShowErrand(true)}
-                className="flex-1 flex items-center justify-center gap-2 py-2.5 rounded-xl border border-zinc-200 text-zinc-700 bg-zinc-50 hover:bg-zinc-100 text-[12px] font-bold transition cursor-pointer active:scale-[0.98]">
-                <ClipboardList size={15} /> Log Expense / Errand
-              </button>
-            </div>
-
-            {/* ── Transaction History ── */}
-            <div>
-              <div className="flex items-center justify-between mb-3">
-                <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider font-['Manrope']">
-                  Transaction History ({errands.length})
-                </span>
-                {unsettledErrands.length > 0 ? (
-                  <span className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
-                    {unsettledErrands.length} PENDING
-                  </span>
-                ) : errands.length > 0 ? (
-                  <span className="text-[10px] font-bold text-green-700 bg-green-50 border border-green-200 px-2 py-0.5 rounded-full">
-                    ALL SETTLED
-                  </span>
-                ) : null}
-              </div>
-
-              <div className="space-y-2.5">
-                {loading ? (
-                  <div className="py-8 text-center text-zinc-400 text-[13px]">Loading transactions…</div>
-                ) : errands.length === 0 ? (
-                  <div className="py-10 text-center text-[13px] text-zinc-400 border border-dashed border-zinc-200 rounded-xl bg-zinc-50/50">
-                    No expenses or advances recorded yet
-                  </div>
-                ) : errands.map(e => {
-                  const cfg = TYPE_CFG[e.type] || TYPE_CFG.errand_fee;
-                  return (
-                    <div key={e.id} className={`group rounded-xl border p-3.5 flex items-start gap-3 transition ${e.is_paid ? "border-zinc-100 bg-zinc-50/70" : "border-zinc-200 bg-white shadow-xs hover:border-zinc-300"}`}>
-                      <div className="mt-0.5 shrink-0">{cfg.icon}</div>
-                      <div className="flex-1 min-w-0">
-                        <div className="text-[13px] font-semibold text-zinc-800 truncate">{e.title}</div>
-                        <div className="text-[11px] text-zinc-400 mt-0.5">{e.date} · {cfg.label}</div>
-                        <div className="mt-2 flex items-center gap-3 opacity-0 group-hover:opacity-100 transition-opacity">
-                          <button onClick={() => setEditingErrand(e)}
-                            className="flex items-center gap-1 text-[10px] font-bold text-zinc-500 hover:text-[#2270b8] transition cursor-pointer">
-                            <Edit2 size={10} /> Edit
-                          </button>
-                          <button onClick={() => handleDeleteErrand(e)} disabled={deletingErrandId === e.id}
-                            className="flex items-center gap-1 text-[10px] font-bold text-zinc-500 hover:text-red-600 transition disabled:opacity-50 cursor-pointer">
-                            <Trash2 size={10} /> {deletingErrandId === e.id ? "Deleting..." : "Delete"}
-                          </button>
-                        </div>
-                      </div>
-                      <div className="text-right shrink-0">
-                        <div className={`text-[13px] font-bold ${cfg.color}`}>₱{(e.amount || 0).toLocaleString()}</div>
-                        <div className={`text-[10px] font-bold mt-0.5 ${e.is_paid ? "text-green-600" : "text-amber-600"}`}>{e.is_paid ? "SETTLED" : "PENDING"}</div>
-                      </div>
-                      {e.receipt_url && (
-                        <a href={e.receipt_url} target="_blank" rel="noopener noreferrer" className="shrink-0" title="View receipt">
-                          <img src={e.receipt_url} alt="Receipt" className="h-10 w-10 object-cover rounded-lg border border-zinc-200 hover:opacity-80 transition shadow-xs" />
-                        </a>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── TAB 2: TASKS ── */}
-      {activeTab === "tasks" && (
-        <div className="flex-1 min-h-0 relative">
-          <div className="pointer-events-none absolute bottom-0 left-0 right-0 h-16 bg-gradient-to-t from-white to-transparent z-10" />
-
-          <div className="h-full overflow-y-auto px-6 py-5 space-y-4 pb-16">
-            <div className="flex items-center justify-between mb-2">
-              <div>
-                <h3 className="text-[13px] font-bold text-zinc-800 font-['Sora']">Assigned Maintenance Tasks</h3>
-                <p className="text-[11px] text-zinc-400">Tickets assigned to {staff.name.split(' ')[0]}</p>
-              </div>
-              <span className="text-[10px] font-bold text-[#0b3860] bg-[#e1ebf4] px-2.5 py-0.5 rounded-full">
-                {assignedTickets.length} {assignedTickets.length === 1 ? "task" : "tasks"}
-              </span>
-            </div>
-
-            <div className="space-y-2.5">
-              {assignedTickets.length === 0 ? (
-                <div className="py-12 text-center text-zinc-400 border border-dashed border-zinc-200 rounded-2xl bg-zinc-50/50">
-                  <Wrench size={28} className="mx-auto mb-2 text-zinc-300" />
-                  <div className="text-[13px] font-semibold text-zinc-600">No maintenance tasks assigned</div>
-                  <div className="text-[11px] text-zinc-400 mt-0.5">Tasks assigned to {staff.name.split(' ')[0]} in the Maintenance tab will show up here.</div>
-                </div>
-              ) : assignedTickets.map(t => (
-                <div key={t.id} className="group rounded-xl border border-zinc-200 bg-white p-3.5 flex items-start gap-3 shadow-xs hover:border-zinc-300 transition">
-                  <div className="mt-0.5 shrink-0 text-[#2270b8] p-2 bg-blue-50 rounded-lg"><Wrench size={15} /></div>
-                  <div className="flex-1 min-w-0">
-                    <div className="text-[13px] font-semibold text-zinc-800 truncate">{t.title}</div>
-                    <div className="text-[11px] text-zinc-400 mt-0.5">{t.unit_label || "Common Area"} · {t.created_at ? new Date(t.created_at).toLocaleDateString("en-PH") : ""}</div>
-                  </div>
-                  <div className="text-right shrink-0">
-                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${t.status === 'settled' ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-700'}`}>
-                      {t.status === 'settled' ? "SETTLED" : "ACTIVE"}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── TAB 3: PROFILE ── */}
-      {activeTab === "profile" && (
-        <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-6 pb-16">
-          {!isEditingProfile ? (
-            <>
-              {/* Profile Details Card */}
-              <div className="rounded-2xl border border-zinc-200/80 bg-white p-5 shadow-xs">
-                <div className="flex items-center justify-between mb-4 border-b border-zinc-100 pb-3">
-                  <span className="text-[11px] font-bold text-zinc-400 uppercase tracking-wider font-['Manrope']">Staff Information</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditName(staff.name || "");
-                      setEditRole(staff.role || "Caretaker");
-                      setEditPhone(staff.phone || "");
-                      setEditPayType(staff.pay_type || "monthly_salary");
-                      setEditSalary(staff.monthly_salary || "");
-                      setEditProps(staff.assigned_properties || []);
-                      setIsEditingProfile(true);
-                    }}
-                    className="flex items-center gap-1 text-[11px] font-bold text-[#0b3860] hover:text-[#1d4f7c] transition cursor-pointer"
-                  >
-                    <Edit2 size={12} /> Edit Details
-                  </button>
-                </div>
-
-                <div className="space-y-3 text-[13px]">
-                  <div className="flex justify-between py-1 border-b border-zinc-50">
-                    <span className="text-zinc-500">Full Name</span>
-                    <span className="font-semibold text-zinc-900">{staff.name}</span>
-                  </div>
-
-                  <div className="flex justify-between py-1 border-b border-zinc-50">
-                    <span className="text-zinc-500">Role</span>
-                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${ROLE_COLORS[staff.role] || ROLE_COLORS.Other}`}>
-                      {staff.role}
-                    </span>
-                  </div>
-
-                  <div className="flex justify-between py-1 border-b border-zinc-50">
-                    <span className="text-zinc-500">Phone</span>
-                    <span className="font-semibold text-zinc-900">{staff.phone || "None listed"}</span>
-                  </div>
-
-                  <div className="flex justify-between py-1 border-b border-zinc-50">
-                    <span className="text-zinc-500">Compensation</span>
-                    <span className="font-semibold text-zinc-900">
-                      {staff.pay_type === "monthly_salary"
-                        ? `₱${(staff.monthly_salary || 0).toLocaleString()} / month`
-                        : "Per Errand / Task"}
-                    </span>
-                  </div>
-
-                  <div className="flex justify-between py-1">
-                    <span className="text-zinc-500">Assigned Properties</span>
-                    <div className="text-right">
-                      {(!staff.assigned_properties || staff.assigned_properties.length === 0) ? (
-                        <span className="text-zinc-400 text-[12px]">All / None</span>
-                      ) : (
-                        <div className="flex flex-col gap-0.5 text-right">
-                          {staff.assigned_properties.map(pid => {
-                            const b = buildings.find(x => x.id === pid);
-                            return (
-                              <span key={pid} className="inline-flex items-center justify-end gap-1 font-semibold text-zinc-800 text-[12px]">
-                                <Building2 size={12} className="text-zinc-400" />
-                                {b ? b.name : "Property"}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      )}
+                    <div className="shrink-0 text-right">
+                      <div className={`text-[14px] font-bold tabular-nums ${type.color}`}>{formatPeso(e.amount)}</div>
+                      <div className={`text-[12px] font-semibold ${e.is_paid ? "text-green-800" : "text-amber-900"}`}>{e.is_paid ? "Settled" : "Open"}</div>
                     </div>
                   </div>
-                </div>
-              </div>
-
-              {/* Danger Zone */}
-              <div className="rounded-2xl border border-red-200/60 bg-red-50/20 p-5">
-                <div className="text-[11px] font-bold text-red-500 uppercase tracking-wider font-['Manrope'] mb-1.5">
-                  Danger Zone
-                </div>
-                <p className="text-[12px] text-zinc-500 mb-3.5 leading-relaxed">
-                  Removing this staff member will take them off the roster and detach their assigned maintenance tickets. Their past logged errands will stay recorded for accounting.
-                </p>
-                <button
-                  type="button"
-                  onClick={handleDeleteStaff}
-                  disabled={deletingStaff}
-                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-[12px] font-bold transition shadow-xs cursor-pointer active:scale-95 disabled:opacity-50"
-                >
-                  <Trash2 size={13} /> {deletingStaff ? "Removing…" : "Remove Staff Member"}
-                </button>
-              </div>
-            </>
-          ) : (
-            /* Inline Edit Form */
-            <form onSubmit={handleSaveProfile} className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-xs space-y-4">
-              <div className="flex items-center justify-between border-b border-zinc-100 pb-3">
-                <h3 className="text-[14px] font-bold text-zinc-900 font-['Sora']">Edit Staff Profile</h3>
-                <button
-                  type="button"
-                  onClick={() => setIsEditingProfile(false)}
-                  className="text-zinc-400 hover:text-zinc-600 transition text-[12px]"
-                >
-                  Cancel
-                </button>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Full Name *</label>
-                <input
-                  required
-                  value={editName}
-                  onChange={e => setEditName(e.target.value)}
-                  className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-[13px] outline-none focus:border-[#2270b8] transition"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Role</label>
-                  <select
-                    value={editRole}
-                    onChange={e => setEditRole(e.target.value)}
-                    className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-[13px] outline-none focus:border-[#2270b8] transition"
-                  >
-                    {ROLES.map(r => <option key={r}>{r}</option>)}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Phone Number</label>
-                  <input
-                    value={editPhone}
-                    onChange={e => setEditPhone(e.target.value)}
-                    placeholder="+63 9XX XXX XXXX"
-                    className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-[13px] outline-none focus:border-[#2270b8] transition"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1.5">Compensation Structure</label>
-                <div className="flex gap-2">
-                  {[["monthly_salary", "Monthly Salary"], ["per_errand", "Per Errand / Task"]].map(([v, l]) => (
-                    <button
-                      key={v}
-                      type="button"
-                      onClick={() => setEditPayType(v)}
-                      className={`flex-1 py-2 rounded-xl text-[11px] font-semibold border transition cursor-pointer ${
-                        editPayType === v ? "bg-[#0b3860] text-white border-[#0b3860]" : "border-zinc-200 text-zinc-600 hover:bg-zinc-50"
-                      }`}
-                    >
-                      {l}
+                  <div className="mt-1 flex items-center justify-end gap-1">
+                    {e.receipt_url && <FileThumb file={e.receipt_url} alt={`receipt for ${e.title}`} className="mr-auto" />}
+                    <button type="button" className={CARD_BUTTON.text} disabled={working} aria-label={`Edit ${e.title}`} onClick={() => setForm(e)}>
+                      <Edit2 size={14} aria-hidden="true" /> Edit
                     </button>
-                  ))}
-                </div>
-              </div>
-
-              {editPayType === "monthly_salary" && (
-                <div>
-                  <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1">Monthly Salary (₱)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    value={editSalary}
-                    onChange={e => setEditSalary(e.target.value)}
-                    className="w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-[13px] outline-none focus:border-[#2270b8] transition"
-                  />
-                </div>
-              )}
-
-              {buildings && buildings.length > 1 && (
-                <div>
-                  <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wider mb-1.5">Assigned Properties</label>
-                  <div className="space-y-1 max-h-32 overflow-y-auto rounded-xl border border-zinc-200 p-2">
-                    {buildings.map(b => (
-                      <label key={b.id} className="flex items-center gap-2 cursor-pointer py-1 px-2 rounded-lg hover:bg-zinc-50">
-                        <input
-                          type="checkbox"
-                          checked={editProps.includes(b.id)}
-                          onChange={() => {
-                            const id = b.id;
-                            setEditProps(p => p.includes(id) ? p.filter(x => x !== id) : [...p, id]);
-                          }}
-                          className="accent-[#2270b8]"
-                        />
-                        <span className="text-[12px] text-zinc-700">{b.name || "Untitled Building"}</span>
-                      </label>
-                    ))}
+                    <button type="button" className={CARD_BUTTON.danger} disabled={working} aria-label={`Delete ${e.title}`} onClick={() => remove(e)}>
+                      <Trash2 size={14} aria-hidden="true" /> Delete
+                    </button>
                   </div>
-                </div>
-              )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
 
-              <div className="pt-2 flex gap-3">
-                <button
-                  type="button"
-                  onClick={() => setIsEditingProfile(false)}
-                  className="rounded-xl border border-zinc-200 px-4 py-2 text-[12px] font-semibold text-zinc-600 hover:bg-zinc-100 transition cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingProfile || !editName.trim()}
-                  className="flex-1 rounded-xl bg-[#0b3860] py-2 text-[12px] font-bold text-white hover:bg-[#154e83] transition disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
-                >
-                  <Save size={13} /> {savingProfile ? "Saving…" : "Save Changes"}
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
-      )}
-
-      {showErrand && <LogErrandModal staff={staff} userId={userId} onClose={() => setShowErrand(false)} />}
-      {showAdvance && <CashAdvanceModal staff={staff} userId={userId} onClose={() => setShowAdvance(false)} />}
-      {editingErrand && <EditErrandModal errand={editingErrand} staff={staff} onClose={() => setEditingErrand(null)} />}
+      {form === "advance" && <CashAdvanceForm staff={staff} userId={userId} entries={errands} onClose={close} />}
+      {form === "expense" && <ExpenseForm staff={staff} userId={userId} buildingId={buildingId} onClose={close} />}
+      {form?.id && <EditEntryForm entry={form} entries={errands} staff={staff} onClose={close} />}
     </div>
   );
 }
 
-export default function StaffTab({ building, buildings, userId }) {
-  const buildingId = building?.id;
-  const { staff, loading } = useStaff(userId, buildingId);
-  const { tickets: maintenanceTickets } = useMaintenanceTickets(buildingId, userId);
-  const [selectedStaff, setSelectedStaff] = useState(null);
-  const [showAdd, setShowAdd] = useState(false);
+function TasksView({ staff, tickets, loading, error, retry }) {
+  if (error) return <LoadProblem error={error} retry={retry} />;
+  if (loading) return <div className="py-10 text-center text-[13px] text-zinc-600">Loading repairs…</div>;
+  if (tickets.length === 0) {
+    return <EmptyNote>No repairs are assigned to {firstName(staff)} at this property. You can assign one in the Maintenance tab.</EmptyNote>;
+  }
+  return (
+    <ul className="space-y-2.5">
+      {tickets.map((t) => (
+        <li key={t.id} className="flex items-start gap-3 rounded-xl border border-zinc-200 bg-white p-3.5">
+          <Wrench size={16} aria-hidden="true" className="mt-0.5 shrink-0 text-[#2270b8]" />
+          <div className="min-w-0 flex-1">
+            <div className="break-words text-[14px] font-semibold text-zinc-900">{t.title}</div>
+            <div className="mt-0.5 text-[12px] text-zinc-600">{t.unit_label || "Common Area"} · {formatDate(t.created_at)}</div>
+          </div>
+          <span className={`shrink-0 rounded-full px-2 py-0.5 text-[12px] font-semibold ${t.status === "settled" ? "bg-green-100 text-green-800" : "bg-amber-100 text-amber-900"}`}>
+            {t.status === "settled" ? "Settled" : "Open"}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
-  // Sync selectedStaff if staff is removed or updated
-  useEffect(() => {
-    if (selectedStaff && !loading && !staff.some(s => s.id === selectedStaff.id)) {
-      setSelectedStaff(null);
-    }
-  }, [staff, selectedStaff, loading]);
+function ProfileView({ staff, buildings, entries, onEdit, onRemoved }) {
+  const { saving: removing, run } = useSave(undefined, { errorToast: true });
+  const { net } = ledgerSummary(entries);
+  const properties = (staff.assigned_properties || []).map((pid) => buildings.find((b) => b.id === pid)?.name || "Another property");
 
-  useEffect(() => {
-    const handleKeyDown = (e) => {
-      if (e.key === "Escape") {
-        setShowAdd(false);
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+  const remove = async () => {
+    const debt = net > 0 ? ` ${firstName(staff)} still has ${formatPeso(net)} of your cash.` : net < 0 ? ` You still owe ${formatPeso(-net)}.` : "";
+    const ok = await confirmDialog({
+      title: `Remove ${staff.name}?`,
+      message: `They disappear from all your properties, and their ledger can't be opened any more.${debt} This can't be undone.`,
+      confirmLabel: "Remove staff member",
+      tone: "danger",
+    });
+    if (!ok) return;
+    if (!(await run(() => deleteStaffDoc(staff.id)))) return;
+    toast(`${staff.name} removed`);
+    onRemoved();
+  };
+
+  const rows = [
+    ["Full name", staff.name],
+    ["Role", staff.role],
+    ["Phone", staff.phone || "Not set"],
+    ["Pay", isPerTask(staff) ? "Paid per task" : `${formatPeso(staff.monthly_salary)} a month`],
+    ["Works at", properties.length ? properties.join(", ") : "Every property"],
+  ];
 
   return (
-    <div className="flex flex-col h-full min-h-0 overflow-hidden">
-      <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* Staff Directory Left Column */}
-        <div className={`${selectedStaff ? "hidden md:flex" : "flex"} w-full md:w-[320px] lg:w-[360px] shrink-0 border-r border-zinc-100 flex-col min-h-0 overflow-hidden bg-zinc-50/30`}>
-          <div className="flex items-center justify-between px-5 py-3.5 border-b border-zinc-100 shrink-0 bg-white">
-            <div className="flex items-center gap-2">
-              <span className="text-[13px] font-bold text-zinc-800 font-['Sora']">Staff Roster</span>
-              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#e1ebf4] text-[#2270b8]">
-                {staff.length}
-              </span>
-            </div>
-            <button onClick={() => setShowAdd(true)}
-              className="flex items-center gap-1 bg-[#0b3860] hover:bg-[#154e83] text-white px-3 py-1.5 rounded-xl text-[11px] font-bold transition shadow-sm cursor-pointer active:scale-95">
-              <Plus size={12} /> Add Staff
-            </button>
-          </div>
-          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2">
-            {loading ? (
-              <div className="py-8 text-center text-zinc-400 text-[13px] animate-fade-in">Loading staff…</div>
-            ) : staff.length === 0 ? (
-              <div className="py-10 text-center border border-dashed border-zinc-200 rounded-xl text-[13px] text-zinc-400 bg-white animate-scale-in">
-                <Users size={28} className="mx-auto mb-2 text-zinc-300" />
-                No staff members yet. Click "Add Staff" to get started.
-              </div>
-            ) : staff.map((s, idx) => (
-              <div key={s.id}
-                onClick={() => setSelectedStaff(s)}
-                style={{ animationDelay: `${Math.min(idx * 50, 300)}ms` }}
-                className={`rounded-xl border p-3 cursor-pointer transition animate-fade-up ${selectedStaff?.id === s.id ? "border-[#2270b8] bg-[#2270b8]/5 shadow-sm" : "border-zinc-200 bg-white hover:border-zinc-300 hover:shadow-sm"}`}>
-                <div className="flex items-center gap-3">
-                  <AvatarInitials name={s.name} />
-                  <div className="flex-1 min-w-0">
-                    <div className="text-[13px] font-bold text-zinc-900 truncate">{s.name}</div>
-                    <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-full ${ROLE_COLORS[s.role] || ROLE_COLORS.Other}`}>{s.role}</span>
-                  </div>
-                  <ChevronRight size={14} className={`shrink-0 transition-transform ${selectedStaff?.id === s.id ? "text-[#2270b8] translate-x-0.5" : "text-zinc-400"}`} />
-                </div>
-                <div className="mt-2 flex items-center justify-between">
-                  <div className="text-[11px] text-zinc-500">
-                    {s.pay_type === "monthly_salary" ? `₱${(s.monthly_salary || 0).toLocaleString()}/mo` : "Per Errand / Task"}
-                    {s.phone && <span className="ml-2 text-zinc-400">· {s.phone}</span>}
-                  </div>
-                  {(s.petty_cash_balance || 0) > 0 && (
-                    <span className="text-[10px] font-bold bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full">
-                      ₱{s.petty_cash_balance.toLocaleString()} advance
-                    </span>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
+    <div className="space-y-5">
+      <section className="rounded-2xl border border-zinc-200 bg-white px-4 pb-3 pt-1">
+        <div className="flex items-center justify-between gap-3 border-b border-zinc-100 py-1.5">
+          <h3 className="text-[12px] font-bold uppercase tracking-[0.06em] text-zinc-600">Details</h3>
+          <button type="button" className={CARD_BUTTON.text} onClick={onEdit}><Edit2 size={14} aria-hidden="true" /> Edit</button>
         </div>
-
-        {/* Staff Ledger Right Column */}
-        <div className={`${selectedStaff ? "flex" : "hidden md:flex"} flex-1 min-h-0 flex-col overflow-hidden bg-white animate-fade-in`}>
-          {selectedStaff ? (() => {
-            const activeStaff = staff.find(s => s.id === selectedStaff.id) || selectedStaff;
-            return <StaffLedger staff={activeStaff} userId={userId} buildings={buildings} onClose={() => setSelectedStaff(null)} maintenanceTickets={maintenanceTickets} />;
-          })() : (
-            <div className="flex flex-col items-center justify-center h-full text-center text-zinc-400 gap-3">
-              <div className="p-4 bg-zinc-100 rounded-full"><User size={28} className="text-zinc-300" /></div>
-              <div>
-                <div className="text-[14px] font-semibold text-zinc-500">Select a Staff Member</div>
-                <div className="text-[12px] mt-0.5">View ledger, record expenses, and manage cash advances.</div>
-              </div>
+        <dl className="divide-y divide-zinc-100 text-[13px]">
+          {rows.map(([label, value]) => (
+            <div key={label} className="flex justify-between gap-4 py-2.5">
+              <dt className="shrink-0 text-zinc-600">{label}</dt>
+              <dd className="min-w-0 break-words text-right font-semibold text-zinc-900">{value}</dd>
             </div>
-          )}
-        </div>
-      </div>
-
-      {showAdd && <AddStaffModal userId={userId} buildingId={buildingId} buildings={buildings} onClose={() => setShowAdd(false)} />}
+          ))}
+        </dl>
+      </section>
+      <button type="button" className={`${CARD_BUTTON.danger} border border-red-200`} disabled={removing} onClick={remove}>
+        <Trash2 size={16} aria-hidden="true" /> {removing ? "Removing…" : "Remove staff member"}
+      </button>
     </div>
   );
 }
 
+function StaffLedger({ staff, userId, buildingId, buildings, onClose, tickets }) {
+  const ledger = useStaffErrands(staff.id, userId);
+  const [tab, setTab] = useState("ledger");
+  const [editing, setEditing] = useState(false);
+  const assigned = tickets.tickets.filter((t) => t.assigned_staff_id === staff.id);
+
+  return (
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-white">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-100 px-3 py-2.5 sm:px-6">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="md:hidden">
+            <button type="button" onClick={onClose} aria-label="Back to staff list" className={ICON_BUTTON}><ArrowLeft size={18} /></button>
+          </div>
+          <AvatarInitials name={staff.name} />
+          <div className="min-w-0">
+            <h2 className="break-words text-[15px] font-bold leading-tight text-zinc-900 font-['Sora']">{staff.name}</h2>
+            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[12px] text-zinc-600">
+              <RoleBadge role={staff.role} />
+              {staff.phone && <a href={`tel:${staff.phone.replace(/[^\d+]/g, "")}`} className="hover:underline">{staff.phone}</a>}
+            </div>
+          </div>
+        </div>
+        <div className="hidden md:block">
+          <button type="button" onClick={onClose} aria-label="Close" className={ICON_BUTTON}><X size={18} /></button>
+        </div>
+      </div>
+
+      <TabBar
+        id="staff-tab"
+        label={`${staff.name}, sections`}
+        active={tab}
+        onChange={setTab}
+        tabs={[
+          { key: "ledger", label: "Ledger", icon: <Receipt size={14} />, badge: ledgerSummary(ledger.errands).open.length },
+          { key: "tasks", label: "Repairs", icon: <Wrench size={14} />, badge: assigned.length },
+          { key: "profile", label: "Profile", icon: <User size={14} /> },
+        ]}
+        className="flex shrink-0 gap-1 overflow-x-auto border-b border-zinc-200 px-3 no-scrollbar sm:px-6"
+        tabClass={(on) => `border-b-2 px-3 text-[13px] font-bold ${on ? "border-[#0b3860] text-[#0b3860]" : "border-transparent text-zinc-600 hover:text-zinc-900"}`}
+      />
+
+      <div id="staff-tab-panel" role="tabpanel" aria-labelledby={`staff-tab-${tab}`} className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+        {tab === "ledger" && <LedgerView staff={staff} userId={userId} buildingId={buildingId} {...ledger} />}
+        {tab === "tasks" && <TasksView staff={staff} {...tickets} tickets={assigned} />}
+        {tab === "profile" && <ProfileView staff={staff} buildings={buildings} entries={ledger.errands} onEdit={() => setEditing(true)} onRemoved={onClose} />}
+      </div>
+
+      {editing && <StaffForm staff={staff} userId={userId} buildings={buildings} onClose={() => setEditing(false)} />}
+    </div>
+  );
+}
+
+function StaffCard({ staff, userId, selected, onSelect }) {
+  const { errands, loading, error } = useStaffErrands(staff.id, userId);
+  const { net } = ledgerSummary(errands);
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      aria-current={selected ? "true" : undefined}
+      className={`w-full rounded-xl border p-3 text-left transition animate-fade-up cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2270b8] ${selected ? "border-[#2270b8] bg-[#2270b8]/5" : "border-zinc-200 bg-white hover:border-zinc-300 hover:shadow-sm"}`}
+    >
+      <span className="flex items-center gap-3">
+        <AvatarInitials name={staff.name} />
+        <span className="min-w-0 flex-1">
+          <span className="block break-words text-[14px] font-bold text-zinc-900">{staff.name}</span>
+          <RoleBadge role={staff.role} />
+        </span>
+        <ChevronRight size={16} aria-hidden="true" className={selected ? "text-[#2270b8]" : "text-zinc-500"} />
+      </span>
+      <span className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[12px] text-zinc-600">
+        <span>{isPerTask(staff) ? "Paid per task" : `${formatPeso(staff.monthly_salary)}/mo`}</span>
+        {!loading && !error && net !== 0 && (
+          <span className={`rounded-full px-2 py-0.5 font-bold ${net > 0 ? "bg-amber-100 text-amber-900" : "bg-[#e1ebf4] text-[#0b3860]"}`}>
+            {net > 0 ? `Has ${formatPeso(net)} of your cash` : `You owe ${formatPeso(-net)}`}
+          </span>
+        )}
+      </span>
+    </button>
+  );
+}
+
+export default function StaffTab({ building, buildings = [], userId }) {
+  const buildingId = building?.id;
+  const { staff, loading, error, retry } = useStaff(userId, buildingId);
+  const tickets = useMaintenanceTickets(buildingId, userId);
+  const [selectedId, setSelectedId] = useState(null);
+  const [showAdd, setShowAdd] = useState(false);
+  // Looked up in the live list, so someone removed or moved elsewhere also leaves this screen
+  const selected = staff.find((s) => s.id === selectedId) || null;
+
+  return (
+    <div className="flex h-full min-h-0 overflow-hidden">
+      <div className={`${selected ? "hidden md:flex" : "flex"} min-h-0 w-full shrink-0 flex-col overflow-hidden border-r border-zinc-200 bg-zinc-50 md:w-[290px] lg:w-[360px]`}>
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-200 bg-white px-4 py-2.5">
+          <h2 className="text-[14px] font-bold text-zinc-900 font-['Sora']">Staff <span className="font-semibold text-zinc-600 tabular-nums">({staff.length})</span></h2>
+          <button type="button" onClick={() => setShowAdd(true)} className={BUTTON.primary}>
+            <Plus size={16} aria-hidden="true" /> Add staff
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
+          {error ? (
+            <LoadProblem error={error} retry={retry} />
+          ) : loading ? (
+            <div className="py-8 text-center text-[13px] text-zinc-600">Loading staff…</div>
+          ) : staff.length === 0 ? (
+            <EmptyNote>
+              <Users size={24} aria-hidden="true" className="mx-auto mb-2 text-zinc-500" />
+              No staff yet. Add your caretaker or cleaner to keep track of cash and expenses.
+            </EmptyNote>
+          ) : staff.map((s) => (
+            <StaffCard key={s.id} staff={s} userId={userId} selected={s.id === selectedId} onSelect={() => setSelectedId(s.id)} />
+          ))}
+        </div>
+      </div>
+
+      <div className={`${selected ? "flex" : "hidden md:flex"} min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-white`}>
+        {selected ? (
+          <StaffLedger key={selected.id} staff={selected} userId={userId} buildingId={buildingId} buildings={buildings} tickets={tickets} onClose={() => setSelectedId(null)} />
+        ) : (
+          <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+            <Building2 size={28} aria-hidden="true" className="text-zinc-400" />
+            <p className="max-w-xs text-[14px] text-zinc-600">Choose a staff member to see their cash advances, expenses and repairs.</p>
+          </div>
+        )}
+      </div>
+
+      {showAdd && <StaffForm userId={userId} buildingId={buildingId} buildings={buildings} onClose={() => setShowAdd(false)} />}
+    </div>
+  );
+}

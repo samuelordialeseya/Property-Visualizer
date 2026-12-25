@@ -7,7 +7,7 @@ import { useThree } from "@react-three/fiber";
 import { useGLTF } from "@react-three/drei";
 import * as THREE from "three";
 import { Upload, Trash2, Check, X, Maximize2, AlertTriangle } from "lucide-react";
-import { uploadModelFile } from "@/hooks/useFirestore";
+import { deleteStoredFile, uploadModelFile } from "@/hooks/useFirestore";
 
 export const SHELL_WARN_BYTES = 15 * 1024 * 1024;
 export const SHELL_MAX_BYTES = 60 * 1024 * 1024;
@@ -191,6 +191,7 @@ export function RealBuildingPanel({
 }) {
   const fileInputRef = useRef(null);
   const [uploading, setUploading] = useState(false);
+  const [progress, setProgress] = useState(0);
   const [error, setError] = useState("");
 
   const t = { ...DEFAULT_SHELL_TRANSFORM, ...(draft || {}) };
@@ -207,12 +208,16 @@ export function RealBuildingPanel({
       setError(`This file is ${formatMB(file.size)}. The limit is ${formatMB(SHELL_MAX_BYTES)}. Export a lower-detail version from your scanning app.`);
       return;
     }
+    setProgress(0);
     setUploading(true);
     try {
-      const owner = building?.user_id || "shared";
       const safeName = file.name.replace(/[^a-z0-9._-]/gi, "_");
-      const path = `users/${owner}/buildings/${building?.id || "draft"}/models/${Date.now()}-${safeName}`;
-      const url = await uploadModelFile(path, file);
+      const path = `buildings/${building.id}/models/${Date.now()}-${safeName}`;
+      const url = await uploadModelFile(path, file, { buildingId: building.id, onProgress: setProgress });
+      // An earlier upload that was never saved would only take up space
+      if (draft?.url && draft.url !== building.shell_model?.url) {
+        deleteStoredFile(draft.url).catch((err) => console.warn("Unused model was not removed:", err));
+      }
       setDraft({
         ...DEFAULT_SHELL_TRANSFORM,
         url,
@@ -221,7 +226,7 @@ export function RealBuildingPanel({
       });
     } catch (err) {
       console.error("Model upload failed:", err);
-      setError("Upload failed. Check your connection and try again.");
+      setError(err?.message || "Upload failed. Check your connection and try again.");
     } finally {
       setUploading(false);
     }
@@ -282,7 +287,7 @@ export function RealBuildingPanel({
         className="press-scale mt-3 w-full flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-[#2270b8] hover:bg-[#3186d6] disabled:opacity-60 text-white text-[12px] font-bold font-['Manrope'] cursor-pointer"
       >
         <Upload size={13} />
-        {uploading ? "Uploading…" : draft?.url ? "Replace model" : "Upload model (.glb)"}
+        {uploading ? `Uploading… ${Math.round(progress * 100)}%` : draft?.url ? "Replace model" : "Upload model (.glb)"}
       </button>
 
       {error && (

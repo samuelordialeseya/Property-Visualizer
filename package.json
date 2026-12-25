@@ -6,7 +6,10 @@
     "dev": "next dev",
     "build": "next build && node scripts/fix_safari_chunks.mjs",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test:unit": "node --test \"tests/unit/**/*.test.mjs\"",
+    "test:rules": "node tests/rules/run.mjs",
+    "test:rules:transition": "node tests/rules/run.mjs transition"
   },
   "dependencies": {
     "@react-three/drei": "^10.7.8",

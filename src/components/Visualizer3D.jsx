@@ -7,13 +7,34 @@ import {
   Building2, ArrowLeft, Pencil, Layers, X, Check, Plus, CopyPlus,
   RotateCw, Trash2, Info, Box, Grid, Square, Search, Upload, Wrench,
   HelpCircle, MousePointer, Move, Maximize2, Palette, ChevronUp,
-  ChevronDown, ChevronLeft, ChevronRight, Sparkles, Copy, Eye, Camera, MapPin, Tag
+  ChevronDown, ChevronLeft, ChevronRight, Sparkles, Copy, Eye, Camera, MapPin, Tag,
+  Undo2, Redo2, Loader2
 } from "lucide-react";
+import {
+  moveRoom,
+  placeRoomAt,
+  resizeRoom,
+  rotateRoom90,
+  findFreeSpot,
+  nextUnitLabel,
+  duplicateRoom,
+  copyFloor,
+  toEditorRoom,
+  layoutChanges,
+  unitRecords,
+  describeEdit,
+  dragTarget,
+  MIN_SIZE,
+  MAX_SIZE,
+} from "@/lib/roomEdit";
 import { UNIT_H } from "@/lib/footprints";
-import { uploadFile, useMaintenanceTickets } from "@/hooks/useFirestore";
+import { useMaintenanceTickets, deleteStoredFile } from "@/hooks/useFirestore";
+import { isRentable, unitStanding } from "@/lib/finance";
 import {
   solveFloorTopology,
   normalizeSpace,
+  fitRoofsToRooms,
+  repairStoredRoofs,
 } from "@/lib/buildingGeometry";
 import {
   ARCHITECTURAL_PRESETS,
@@ -29,6 +50,11 @@ import {
   BuildingRoofs3D,
 } from "./ArchitecturalSceneElements";
 import Blueprint2DView from "./Blueprint2DView";
+import Dialog from "./ui/Dialog";
+import { confirmDialog } from "./ui/ConfirmDialog";
+import { toast, dismissToast } from "./ui/Toast";
+import { useStoredFileUrl } from "./ui/StoredImage";
+import { BUTTON } from "./ui/buttonStyles";
 import { RealBuildingShell, RealBuildingPanel, ShellErrorBoundary } from "./RealBuildingModel";
 
 function checkWebGLSupport() {
@@ -80,6 +106,24 @@ const WINDOW_COLOR     = 0xf9d392;
 const DOOR_COLOR       = 0x479de9;
 const GROUND_COLOR     = 0x121720;
 const SLAB_COLOR       = 0x1a222c;
+
+// What a building looks like before its first Save Layout
+const DEFAULT_ARCHITECTURE = {
+  floor_height: 2.6,
+  wall_material: "stucco",
+  exterior_color: "#e5dacb",
+  railing_style: "steel_grill",
+  roof_type: "gable",
+};
+
+const SAVE_PATIENCE_MS = 8000;
+
+// "Unit 101, Unit 102 and 3 more"
+const nameRooms = (labels, max = 3) => {
+  if (labels.length <= 1) return labels[0] || "";
+  if (labels.length <= max) return `${labels.slice(0, -1).join(", ")} and ${labels[labels.length - 1]}`;
+  return `${labels.slice(0, max - 1).join(", ")} and ${labels.length - max + 1} more`;
+};
 
 const STATUS_CSS = { occupied: '#d98a53', overdue: '#e05c5c', vacant: '#6e8592' };
 
@@ -183,6 +227,7 @@ function UnitHitboxVolume3D({
   hoveredUnitId,
   onHover,
   isEditMode,
+  onDragStart,
   hasActiveTicket,
   isOrbiting,
   isLowPower,
@@ -259,6 +304,12 @@ function UnitHitboxVolume3D({
     if (onClick) onClick(unit);
   };
 
+  const handlePointerDown = (e) => {
+    if (!isEditMode || !onDragStart || e.pointerType !== "mouse" || e.button !== 0) return;
+    e.stopPropagation();
+    onDragStart(norm, e.point, e.nativeEvent);
+  };
+
   const handlePointerOver = (e) => {
     if (e.pointerType === "mouse") {
       e.stopPropagation();
@@ -279,6 +330,7 @@ function UnitHitboxVolume3D({
       <mesh
         position={[0, isCutaway ? 0.06 : bh / 2, 0]}
         onClick={handleSelect}
+        onPointerDown={handlePointerDown}
         onPointerOver={handlePointerOver}
         onPointerOut={handlePointerOut}
       >
@@ -607,6 +659,7 @@ function Building({
   siteContext = {},
   buildingAddress = "",
   isEditMode = false,
+  onRoomDragStart,
   // null = normal generated building; "real" / "xray" = a scanned GLB model is
   // standing in for the generated walls, roofs and photo facade.
   shellMode = null,
@@ -625,6 +678,7 @@ function Building({
       exterior_color: building?.architecture?.exterior_color || "#e5dacb",
       railing_style: building?.architecture?.railing_style || "steel_grill",
       roof_type: building?.architecture?.roof_type || "gable",
+      roof_material: building?.architecture?.roof_material || null,
       roofs: building?.architecture?.roofs || null,
     }),
     [building?.architecture, floorHeight, wallFinish]
@@ -746,6 +800,7 @@ function Building({
                       hoveredUnitId={hoveredUnitId}
                       onHover={onHover}
                       isEditMode={isEditMode}
+                      onDragStart={onRoomDragStart}
                       hasActiveTicket={hasActiveTicket}
                       isOrbiting={isOrbiting}
                       isLowPower={isLowPower}
@@ -774,21 +829,6 @@ function Building({
   );
 }
 
-// Convert editorRooms into a shape that UnitBox/StructuralBox can render
-function editorRoomsToUnits(editorRooms) {
-  return editorRooms.map(r => ({
-    ...r,
-    element_type: r.element_type || 'unit',
-    status: r.status || 'vacant',
-    material_type: r.material_type || 'stucco',
-    texture_url: r.texture_url || null,
-    wall_color: r.wall_color || '#4a5a66',
-    has_balcony: !!r.has_balcony,
-    balcony_side: r.balcony_side || 'S',
-    balcony_depth: r.balcony_depth || 1.0,
-  }));
-}
-
 // ─── Ground + grid ───────────────────────────────────────────────────────────
 function Ground({ onGroundClick }) {
   return (
@@ -809,32 +849,173 @@ function Ground({ onGroundClick }) {
   );
 }
 
+// ─── Number input that tolerates typing (empty / partial values) ─────────────
+// Commits every valid in-range value live, and clamps whatever is left on blur,
+// instead of snapping back to a default on each keystroke.
+function NumberField({ value, onCommit, min, max, step = 0.1 }) {
+  const [draft, setDraft] = useState(null); // null = show the real value
+  const committed = useRef(null);
+  const shown = draft ?? String(Math.round(Number(value) * 100) / 100);
+  // Leaving the field reports the same number again, which must not become an undo step.
+  const commit = (n) => {
+    if (n === committed.current || Math.abs(n - Number(shown === draft ? value : shown)) < 0.005) return;
+    committed.current = n;
+    onCommit(n);
+  };
+  return (
+    <input
+      type="number"
+      inputMode="decimal"
+      step={step}
+      min={min}
+      max={max}
+      value={shown}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        const n = parseFloat(e.target.value);
+        if (Number.isFinite(n) && n >= min && n <= max) commit(n);
+      }}
+      onBlur={() => {
+        if (draft !== null) {
+          const n = parseFloat(draft);
+          if (Number.isFinite(n)) commit(Math.min(max, Math.max(min, n)));
+        }
+        committed.current = null;
+        setDraft(null);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") e.currentTarget.blur();
+      }}
+      className="w-full bg-[#0b0f13] border border-[#262f38] rounded-xl px-2.5 py-1.5 text-[12px] font-['Sora'] tabular-nums text-[#f0f6fc] outline-none focus:border-[#2270b8]"
+    />
+  );
+}
+
+// ─── Drag-to-move for rooms in the layout studio ─────────────────────────────
+// A room's pointerdown calls apiRef.current.start(...). From there we track the mouse on
+// `window`, project it onto a horizontal plane at the grab height, and report the new
+// room centre. Nothing happens until the pointer moves a few pixels, so a plain click
+// still just selects. Orbit rotate/pan are switched off by the parent while the cursor is
+// over a room, which is why the controls never fight the drag.
+function RoomDragController({ apiRef, onBegin, onMove, onEnd }) {
+  const { gl, camera, invalidate } = useThree();
+  useEffect(() => {
+    const raycaster = new THREE.Raycaster();
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+    const hit = new THREE.Vector3();
+    const ndc = new THREE.Vector2();
+    let drag = null;
+
+    const project = (e) => {
+      const rect = gl.domElement.getBoundingClientRect();
+      ndc.set(
+        ((e.clientX - rect.left) / rect.width) * 2 - 1,
+        -((e.clientY - rect.top) / rect.height) * 2 + 1
+      );
+      raycaster.setFromCamera(ndc, camera);
+      plane.constant = -drag.planeY;
+      return raycaster.ray.intersectPlane(plane, hit) ? hit : null;
+    };
+
+    const move = (e) => {
+      if (!drag) return;
+      if (!drag.active) {
+        if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 5) return;
+        drag.active = true;
+        gl.domElement.style.cursor = "grabbing";
+        onBegin(drag.id);
+      }
+      const p = project(e);
+      if (p) {
+        onMove(drag.id, p.x + drag.offX, p.z + drag.offZ);
+        invalidate();
+      }
+    };
+
+    const up = () => {
+      if (!drag) return;
+      const wasActive = drag.active;
+      drag = null;
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      gl.domElement.style.cursor = "";
+      if (wasActive) onEnd();
+    };
+
+    apiRef.current = {
+      start(id, roomX, roomZ, point, nativeEvent) {
+        if (drag) return;
+        drag = {
+          id,
+          planeY: point.y,
+          offX: roomX - point.x,
+          offZ: roomZ - point.z,
+          startX: nativeEvent.clientX,
+          startY: nativeEvent.clientY,
+          active: false,
+        };
+        window.addEventListener("pointermove", move);
+        window.addEventListener("pointerup", up);
+        window.addEventListener("pointercancel", up);
+      },
+    };
+
+    return () => {
+      apiRef.current = null;
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      gl.domElement.style.cursor = "";
+      drag = null;
+    };
+  }, [gl, camera, invalidate, apiRef, onBegin, onMove, onEnd]);
+  return null;
+}
+
+const siteContextOf = (building) =>
+  building?.site_context || {
+    streetName: building?.address ? building.address.split(",")[0].trim() : "",
+    streetSide: "front",
+    showMainGate: true,
+    parkingSide: "right",
+    landmarks: [
+      { id: "default_guard", label: "Main Gate / Guard", position: "front-left" },
+    ],
+  };
+
 // ─── Agent Blueprint Importer & Multi-Story Architectural Presets Modal ──────
-function BlueprintImportModal({ building, editorRooms, onApplyRooms, onClose }) {
+// `blockedRooms`: rooms whose tenant or bills would be deleted; while there are any, nothing can be loaded.
+function BlueprintImportModal({ building, editorRooms, blockedRooms, onApplyRooms, onClose }) {
+  const blocked = blockedRooms.length > 0;
   const [tab, setTab] = useState("presets"); // "presets" | "json"
   const [jsonText, setJsonText] = useState("");
   const [jsonError, setJsonError] = useState("");
   const [copied, setCopied] = useState(false);
 
-  const handleLoadPreset = (preset) => {
+  const handleLoadPreset = async (preset) => {
     const generated = preset.generateRooms();
-    onApplyRooms(generated, preset.architecture || null);
-    onClose();
+    if (await onApplyRooms(generated, preset.architecture || null)) onClose();
   };
 
-  const handleApplyJson = () => {
+  const handleApplyJson = async () => {
     setJsonError("");
     if (!jsonText.trim()) {
       setJsonError("Paste the Agent Blueprint JSON first.");
       return;
     }
+    let blueprint;
     try {
-      const { rooms, architecture } = parseAgentBlueprintJSON(jsonText);
-      onApplyRooms(rooms, architecture || null);
-      onClose();
+      blueprint = parseAgentBlueprintJSON(jsonText);
     } catch (err) {
-      setJsonError(err.message || "Invalid JSON format.");
+      setJsonError(
+        err instanceof SyntaxError
+          ? "This text is not a complete blueprint. Copy all of it, from the first { to the last }, and paste it again."
+          : err.message || "This blueprint can't be read."
+      );
+      return;
     }
+    if (await onApplyRooms(blueprint.rooms, blueprint.architecture || null)) onClose();
   };
 
   const handleCopyCurrent = async () => {
@@ -905,6 +1086,19 @@ function BlueprintImportModal({ building, editorRooms, onApplyRooms, onClose }) 
           </button>
         </div>
 
+        {blocked && (
+          <div role="note" className="mx-6 mt-4 rounded-2xl border border-amber-400/40 bg-amber-500/10 p-4 text-[12px] leading-relaxed text-amber-100 font-['Manrope']">
+            <p className="font-bold text-amber-200">Templates and blueprints are switched off for this building</p>
+            <p className="mt-1">
+              Loading one replaces every room, and {nameRooms(blockedRooms)} {blockedRooms.length === 1 ? "has" : "have"} a tenant or
+              past bills that would be deleted too.
+            </p>
+            <p className="mt-1">
+              You can still change this layout room by room. To use a template, add a new property and load it there.
+            </p>
+          </div>
+        )}
+
         {tab === "presets" ? (
           <div className="p-6 space-y-3.5">
             {ARCHITECTURAL_PRESETS.map((preset) => (
@@ -925,7 +1119,8 @@ function BlueprintImportModal({ building, editorRooms, onApplyRooms, onClose }) 
                 <button
                   type="button"
                   onClick={() => handleLoadPreset(preset)}
-                  className="shrink-0 px-4 py-2.5 rounded-xl bg-[#2270b8] hover:bg-[#3186d6] text-white text-[12px] font-bold font-['Manrope'] transition shadow-md active:scale-95 cursor-pointer"
+                  disabled={blocked}
+                  className="shrink-0 disabled:opacity-40 disabled:cursor-not-allowed px-4 py-2.5 rounded-xl bg-[#2270b8] hover:bg-[#3186d6] text-white text-[12px] font-bold font-['Manrope'] transition shadow-md active:scale-95 cursor-pointer"
                 >
                   Load Template →
                 </button>
@@ -985,7 +1180,8 @@ function BlueprintImportModal({ building, editorRooms, onApplyRooms, onClose }) 
               <button
                 type="button"
                 onClick={handleApplyJson}
-                className="px-5 py-2.5 rounded-xl bg-[#2270b8] hover:bg-[#3186d6] text-white text-[12px] font-bold font-['Manrope'] shadow-lg transition cursor-pointer"
+                disabled={blocked}
+                className="disabled:opacity-40 disabled:cursor-not-allowed px-5 py-2.5 rounded-xl bg-[#2270b8] hover:bg-[#3186d6] text-white text-[12px] font-bold font-['Manrope'] shadow-lg transition cursor-pointer"
               >
                 Apply Blueprint to 3D Scene →
               </button>
@@ -1022,8 +1218,8 @@ function BuilderGuideModal({ onClose }) {
       title: "Selecting & Moving Elements",
       tips: [
         "Click any room, hallway, or stairwell block in the 3D scene to select it",
-        "Click and drag across the floor grid to reposition, or use the 0.5m nudge arrows in the right inspector",
-        "Use Arrow Keys on your keyboard to resize width and depth",
+        "Drag a room with the mouse to move it (it snaps to a 0.5 m grid), or use the nudge arrows / keyboard arrow keys (Shift = 2 m)",
+        "Type Width and Depth in the inspector to resize, press Rotate to swap them, Ctrl+D duplicates, Delete removes, Ctrl+Z / Ctrl+Shift+Z undo and redo, Ctrl+S saves",
       ],
     },
     {
@@ -1150,19 +1346,38 @@ class WebGLErrorBoundary extends Component {
   }
 }
 
-export default function Visualizer3D({ building, units, selectedUnitId, onSelectUnit, onBack, onSaveLayout, onUpdateBuilding, onCancelNewBuilding }) {
-  const [editMode, setEditMode] = useState(false);
-  const [viewMode, setViewMode] = useState("3d"); // "3d" or "2d"
-  const [cutawayMode, setCutawayMode] = useState(false); // false = Exterior Shell, true = Dollhouse Cutaway
-  const [isWebGLSupported, setIsWebGLSupported] = useState(true);
+// See SpatialView.jsx for what `building.is_draft`, onCreateBuilding, onCancelNewBuilding and
+// onDirtyChange mean. SpatialView also gives this component a new key for every building.
+export default function Visualizer3D({
+  building,
+  units: storedUnits,
+  selectedUnitId,
+  onSelectUnit,
+  onBack,
+  makeRoomId,
+  onSaveLayout,
+  onUpdateBuilding,
+  onCreateBuilding,
+  onCancelNewBuilding,
+  onDirtyChange,
+}) {
+  // Colours and counts follow the bills, like the dashboard, not a label nobody updated.
+  const units = useMemo(
+    () =>
+      storedUnits.map((u) => {
+        if (!isRentable(u)) return u;
+        const standing = unitStanding(u);
+        const status = standing === "vacant" || standing === "overdue" ? standing : "occupied";
+        return status === u.status ? u : { ...u, status };
+      }),
+    [storedUnits]
+  );
 
-  useEffect(() => {
-    const supported = checkWebGLSupport();
-    setIsWebGLSupported(supported);
-    if (!supported) {
-      setViewMode("2d");
-    }
-  }, []);
+  const [editMode, setEditMode] = useState(false);
+  // Loaded without server rendering, so the browser can be asked right away
+  const [isWebGLSupported] = useState(checkWebGLSupport);
+  const [viewMode, setViewMode] = useState(isWebGLSupported ? "3d" : "2d");
+  const [cutawayMode, setCutawayMode] = useState(false); // false = Exterior Shell, true = Dollhouse Cutaway
 
   const [showBuilderGuide, setShowBuilderGuide] = useState(false);
   const [showBlueprintModal, setShowBlueprintModal] = useState(false);
@@ -1173,58 +1388,70 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
   const [facadePhotos, setFacadePhotos] = useState(() => building?.facade_photos || {});
   const [facadeOpacity, setFacadeOpacity] = useState(() => building?.facade_opacity ?? 0.85);
   const [autoXRayOnSelect, setAutoXRayOnSelect] = useState(true);
-  const [wallFinish, setWallFinish] = useState(() => building?.wall_finish || "concrete");
-  const [siteContext, setSiteContext] = useState(() =>
-    building?.site_context || {
-      streetName: building?.address ? building.address.split(",")[0].trim() : "",
-      streetSide: "front",
-      showMainGate: true,
-      parkingSide: "right",
-      landmarks: [
-        { id: "default_guard", label: "Main Gate / Guard", position: "front-left" },
-      ],
-    }
-  );
+  // Walls have one source, architecture.wall_material. wall_finish is where the photo dialog
+  // used to save it. wallDraft is a choice in that dialog that is not saved yet.
+  const savedWallFinish = building?.architecture?.wall_material || building?.wall_finish || "concrete";
+  const [wallDraft, setWallDraft] = useState(null);
+  const [siteContext, setSiteContext] = useState(() => siteContextOf(building));
+  const siteDialogStart = useRef(null);
 
-  useEffect(() => {
-    setFacadePhotos(building?.facade_photos || {});
-    setFacadeOpacity(building?.facade_opacity ?? 0.85);
-    setWallFinish(building?.wall_finish || "concrete");
-    setSiteContext(
-      building?.site_context || {
-        streetName: building?.address ? building.address.split(",")[0].trim() : "",
-        streetSide: "front",
-        showMainGate: true,
-        parkingSide: "right",
-        landmarks: [
-          { id: "default_guard", label: "Main Gate / Guard", position: "front-left" },
-        ],
-      }
-    );
-  }, [building?.id]);
+  const openSiteDialog = () => {
+    siteDialogStart.current = { facadePhotos, facadeOpacity, siteContext };
+    setShowSiteFacadeModal(true);
+  };
+
+  // Everything in that dialog previews live, so closing it without saving has to put it back.
+  const closeSiteDialog = async () => {
+    const start = siteDialogStart.current;
+    const changed =
+      wallDraft !== null ||
+      JSON.stringify(start) !== JSON.stringify({ facadePhotos, facadeOpacity, siteContext });
+    if (
+      changed &&
+      !(await confirmDialog({
+        title: "Close without saving?",
+        message: "Your new photos and street details will be lost.",
+        confirmLabel: "Close without saving",
+        cancelLabel: "Go back",
+        tone: "danger",
+      }))
+    ) return;
+    if (start) {
+      setFacadePhotos(start.facadePhotos);
+      setFacadeOpacity(start.facadeOpacity);
+      setSiteContext(start.siteContext);
+    }
+    setWallDraft(null);
+    setShowSiteFacadeModal(false);
+  };
 
   const handlePersistSiteAndFacade = async () => {
-    if (!onUpdateBuilding) {
-      setShowSiteFacadeModal(false);
-      return;
-    }
     setSavingSiteFacade(true);
     try {
-      await onUpdateBuilding({
+      await onUpdateBuilding?.({
         facade_photos: facadePhotos,
         facade_opacity: facadeOpacity,
-        wall_finish: wallFinish,
         site_context: siteContext,
+        ...(wallDraft
+          ? { architecture: { ...DEFAULT_ARCHITECTURE, ...(building?.architecture || {}), wall_material: wallDraft } }
+          : {}),
       });
+      setWallDraft(null);
       setShowSiteFacadeModal(false);
-      setSaveToast(true);
-      setTimeout(() => setSaveToast(false), 2500);
+      toast("Photos and street details saved");
     } catch (err) {
       console.error("Failed to save facade photos & street context:", err);
+      toast.error("The photos and street details weren't saved. Check your connection and try again.");
     } finally {
       setSavingSiteFacade(false);
     }
   };
+
+  // Previews the wall chosen in the photo dialog before it is saved
+  const viewBuilding = useMemo(
+    () => (wallDraft ? { ...building, architecture: { ...(building?.architecture || {}), wall_material: wallDraft } } : building),
+    [building, wallDraft]
+  );
 
   const hasAnyFacadePhoto = Boolean(
     facadePhotos?.front || facadePhotos?.back || facadePhotos?.left || facadePhotos?.right
@@ -1251,8 +1478,11 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
   const activeShell = showShellPanel ? shellDraft : building?.shell_model || null;
   const shellStatusCurrent = shellStatus.url === activeShell?.url;
   const shellStats = shellStatusCurrent ? shellStatus.stats : null;
-  const shellLoadError = shellStatusCurrent && shellStatus.error;
+  const shellModelError = shellStatusCurrent && shellStatus.error;
   const shellUrl = activeShell?.url || null;
+  // Saved models are references that have to be turned into something the loader can fetch.
+  const { url: shellFileUrl, error: shellFileError } = useStoredFileUrl(shellUrl);
+  const shellLoadError = Boolean(shellModelError || shellFileError);
   const handleShellStats = useCallback(
     (stats) => setShellStatus({ url: shellUrl, stats, error: false }),
     [shellUrl]
@@ -1270,7 +1500,16 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
     setShellView("xray"); // see the units inside while lining things up
   };
 
+  // A model that was uploaded but never saved would only take up space.
+  const discardShellUpload = () => {
+    const uploaded = shellDraft?.url;
+    if (uploaded && uploaded !== building?.shell_model?.url) {
+      deleteStoredFile(uploaded).catch((err) => console.warn("Unused model was not removed:", err));
+    }
+  };
+
   const closeShellPanel = () => {
+    discardShellUpload();
     setShowShellPanel(false);
     setShellDraft(building?.shell_model || null);
     setShellView("real");
@@ -1278,14 +1517,18 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
 
   const persistShell = async (value) => {
     setSavingShell(true);
+    const previous = building?.shell_model?.url;
     try {
       await onUpdateBuilding?.({ shell_model: value });
       setShowShellPanel(false);
       setShellView("real");
-      setSaveToast(true);
-      setTimeout(() => setSaveToast(false), 2500);
+      toast(value ? "Building model saved" : "Building model removed");
+      if (previous && previous !== value?.url) {
+        deleteStoredFile(previous).catch((err) => console.warn("Old model was not removed:", err));
+      }
     } catch (err) {
       console.error("Failed to save real building model:", err);
+      toast.error("The building model wasn't saved. Check your connection and try again.");
     } finally {
       setSavingShell(false);
     }
@@ -1294,12 +1537,14 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
   const [showFirstEntryHint, setShowFirstEntryHint] = useState(false);
   const [navTipDismissed, setNavTipDismissed] = useState(false);
   const [mobileTipDismissed, setMobileTipDismissed] = useState(false);
-  const [saveToast, setSaveToast] = useState(false);
   const hasShownHint = useRef(false);
   const [editorRooms, setEditorRooms] = useState([]);
   const [editorArchitecture, setEditorArchitecture] = useState(() => building?.architecture || null);
+  // The rooms the stored roofs were drawn for (see fitRoofsToRooms)
+  const [roofBaseRooms, setRoofBaseRooms] = useState([]);
+  // Last saved { rooms, architecture }; what the studio compares with and saves against
+  const [studioStart, setStudioStart] = useState(null);
   const [selectedEditorRoomId, setSelectedEditorRoomId] = useState(null);
-  const [deletedRoomIds, setDeletedRoomIds] = useState([]);
   const [cameraPreset, setCameraPreset] = useState("isometric");
   const [isOrbiting, setIsOrbiting] = useState(false);
   const perfProfile = useMemo(() => checkDevicePerformance(), []);
@@ -1311,9 +1556,8 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
   const [pinMode, setPinMode] = useState("auto"); // "auto" | "all" | "off"
   const [hoveredUnitId, setHoveredUnitId] = useState(null);
   const [studioTab, setStudioTab] = useState("space"); // "space" | "building"
-  const [optimisticUnits, setOptimisticUnits] = useState(null);
 
-  const hasShell = Boolean(activeShell?.url) && !shellLoadError;
+  const hasShell = Boolean(shellFileUrl) && !shellLoadError;
   // The real model replaces the generated exterior only in the normal 3D view;
   // Cutaway, 2D and Studio keep the generated building.
   const shellMode =
@@ -1321,22 +1565,21 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
       ? shellView
       : null;
   const shellFloorHeight = Number(building?.architecture?.floor_height) || 2.6;
-  const shellClipHeight =
-    activeFloor !== "All" ? Number(activeFloor) * shellFloorHeight + 0.02 : null;
   const shellUnitBounds = useMemo(
     () => computeBuildingBounds(units, shellFloorHeight),
     [units, shellFloorHeight]
   );
 
   // Auto-focus the "space" tab when selecting a room in Studio mode
-  useEffect(() => {
-    if (selectedEditorRoomId) {
-      setStudioTab("space");
-    }
-  }, [selectedEditorRoomId]);
+  const [tabRoomId, setTabRoomId] = useState(null);
+  if (tabRoomId !== selectedEditorRoomId) {
+    setTabRoomId(selectedEditorRoomId);
+    if (selectedEditorRoomId) setStudioTab("space");
+  }
 
   // ── Tickets for indicator
-  const { tickets } = useMaintenanceTickets(building?.id, building?.user_id);
+  const isDraft = Boolean(building?.is_draft);
+  const { tickets } = useMaintenanceTickets(isDraft ? null : building?.id, building?.user_id);
 
   // Count only rentable units for the HUD badge
   const rentableUnitsCount = useMemo(() => {
@@ -1345,7 +1588,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
 
   // Live status counts for interactive bottom dock filter pills
   const statusCounts = useMemo(() => {
-    const rentable = (optimisticUnits || units).filter(
+    const rentable = units.filter(
       (u) => !u.element_type || u.element_type === "unit"
     );
     let occupied = 0;
@@ -1362,98 +1605,317 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
       if (hasTicket) maintenance++;
     });
     return { occupied, overdue, vacant, maintenance };
-  }, [units, optimisticUnits, tickets]);
+  }, [units, tickets]);
 
   // Live search match count
   const searchMatchCount = useMemo(() => {
     if (!searchQuery.trim()) return 0;
     const q = searchQuery.toLowerCase();
-    return (optimisticUnits || units).filter(
+    return units.filter(
       (u) =>
         (!u.element_type || u.element_type === "unit") &&
         (u.unit_label?.toLowerCase().includes(q) ||
           u.tenant?.name?.toLowerCase().includes(q))
     ).length;
-  }, [units, optimisticUnits, searchQuery]);
+  }, [units, searchQuery]);
 
   // Derive unique floor list from units
   const floorList = useMemo(() => {
     const source = editMode ? editorRooms : units;
-    const floors = [...new Set(source.map(u => u.floor || 1))].sort((a, b) => a - b);
-    return floors;
+    return [...new Set(source.map((u) => Number(u.floor) || 1))].sort((a, b) => a - b);
   }, [units, editorRooms, editMode]);
 
-  // Setup card — shown for new buildings (no name) OR when user clicks edit info
-  const isNewBuilding = !building?.name;
-  const [showSetupCard, setShowSetupCard] = useState(isNewBuilding);
-  const [setupIsNew, setSetupIsNew] = useState(isNewBuilding);
+  // The chosen floor can disappear (undo, deleting its last room). Showing "All" then beats a
+  // roofless building with no button to bring the roof back.
+  const visibleFloor = floorList.includes(Number(activeFloor)) ? Number(activeFloor) : "All";
+  const shellClipHeight =
+    visibleFloor !== "All" ? visibleFloor * shellFloorHeight + 0.02 : null;
+
+  // The 2D plan always shows one floor, because floors drawn on top of each other can't be
+  // read. It has its own choice, so going back to 3D doesn't show a cut-open building.
+  const [planFloor, setPlanFloor] = useState(null);
+  const shownPlanFloor = floorList.includes(planFloor)
+    ? planFloor
+    : visibleFloor !== "All" ? visibleFloor : floorList[0] ?? 1;
+  const isPlanView = viewMode === "2d" && !editMode;
+
+  const openPlanView = () => {
+    const selected = units.find((u) => u.id === selectedUnitId);
+    if (selected) setPlanFloor(Number(selected.floor) || 1);
+    setViewMode("2d");
+  };
+
+  const handleSearchChange = (text) => {
+    setSearchQuery(text);
+    const q = text.trim().toLowerCase();
+    if (!q || !isPlanView) return;
+    // Someone living on another floor would otherwise look like no result at all.
+    const floors = units
+      .filter((u) => isRentable(u) && (u.unit_label?.toLowerCase().includes(q) || u.tenant?.name?.toLowerCase().includes(q)))
+      .map((u) => Number(u.floor) || 1);
+    if (floors.length > 0 && !floors.includes(shownPlanFloor)) setPlanFloor(Math.min(...floors));
+  };
+
+  // Setup card: for a draft that is not stored yet, for older records that were stored before
+  // they got a name, and when the user edits the name. A blank name alone never means "new".
+  const needsSetup = isDraft || (building?.is_new === true && !building?.name?.trim());
+  const [showSetupCard, setShowSetupCard] = useState(needsSetup);
+  const [setupIsNew, setSetupIsNew] = useState(needsSetup);
   const [setupName, setSetupName] = useState(building?.name || "");
   const [setupAddress, setSetupAddress] = useState(building?.address || "");
   const [setupSaving, setSetupSaving] = useState(false);
+  const [setupError, setSetupError] = useState("");
 
   const openEditInfo = () => {
     setSetupName(building?.name || "");
     setSetupAddress(building?.address || "");
+    setSetupError("");
     setSetupIsNew(false);
     setShowSetupCard(true);
   };
 
   const handleSetupSave = async (e) => {
     e.preventDefault();
-    if (!setupName.trim()) return;
+    if (setupSaving || !setupName.trim()) return;
     setSetupSaving(true);
-    await onUpdateBuilding?.({ name: setupName.trim(), address: setupAddress.trim(), is_new: false });
-    setSetupSaving(false);
-    setShowSetupCard(false);
-  };
-
-  const handleSetupCancel = async () => {
-    if (setupIsNew) {
-      await onCancelNewBuilding?.();
-    } else {
-      setShowSetupCard(false);
+    setSetupError("");
+    const details = { name: setupName.trim(), address: setupAddress.trim() };
+    try {
+      if (isDraft) {
+        await onCreateBuilding(details);
+      } else {
+        await onUpdateBuilding?.({ ...details, is_new: false });
+        setShowSetupCard(false);
+      }
+    } catch (err) {
+      console.error("Failed to save building details:", err);
+      setSetupError(
+        isDraft
+          ? "The building wasn't created. Check your connection and try again."
+          : "The details weren't saved. Check your connection and try again."
+      );
+    } finally {
+      setSetupSaving(false);
     }
   };
 
+  // Never deletes: a stored building, even one without a name, may already have tenants.
+  const handleSetupCancel = () => {
+    if (!setupIsNew) setShowSetupCard(false);
+    else if (isDraft) onCancelNewBuilding?.();
+    else onBack?.();
+  };
+
+  // ── Undo / redo for the layout studio ────────────────────────────────────
+  // A snapshot holds the rooms, the building style and the rooms its roofs belong to, because
+  // a template replaces all three. One is pushed on every change, except:
+  //  - while a 3D drag is running (one snapshot is pushed when the drag starts), and
+  //  - when the same field of the same room changes again within 600 ms (typing a number).
+  const undoStack = useRef([]);
+  const redoStack = useRef([]);
+  const prevSnapRef = useRef(null);
+  const latestRef = useRef({ rooms: [], architecture: null, roofBase: [] });
+  const dragActiveRef = useRef(false);
+  const lastEditRef = useRef({ key: null, at: 0 });
+  const sessionRef = useRef(0); // counts studio openings, so a late save result can't touch the next one
+  const confirmedStartRef = useRef(null);
+  const saveErrorToast = useRef(null);
+  const [historyInfo, setHistoryInfo] = useState({ undo: 0, redo: 0 });
+  const [isSaving, setIsSaving] = useState(false);
+  const [syncPending, setSyncPending] = useState(false); // saved here, waiting for the internet
+  const [notice, setNotice] = useState(null); // { title, message } with only an OK button
+  const [isDraggingRoom, setIsDraggingRoom] = useState(false);
+
+  const syncHistoryInfo = useCallback(() => {
+    setHistoryInfo({ undo: undoStack.current.length, redo: redoStack.current.length });
+  }, []);
+
+  const pushUndo = useCallback((snap) => {
+    undoStack.current.push(snap);
+    if (undoStack.current.length > 60) undoStack.current.shift();
+    redoStack.current = [];
+  }, []);
+
+  const resetHistory = () => {
+    undoStack.current = [];
+    redoStack.current = [];
+    prevSnapRef.current = null;
+    lastEditRef.current = { key: null, at: 0 };
+    setHistoryInfo({ undo: 0, redo: 0 });
+  };
+
+  useEffect(() => {
+    const snap = { rooms: editorRooms, architecture: editorArchitecture, roofBase: roofBaseRooms };
+    latestRef.current = snap;
+    if (!editMode) {
+      prevSnapRef.current = null;
+      return;
+    }
+    const prev = prevSnapRef.current;
+    prevSnapRef.current = snap;
+    if (prev === null || (prev.rooms === snap.rooms && prev.architecture === snap.architecture)) return;
+    if (dragActiveRef.current) return;
+    const edit = describeEdit(prev, snap);
+    if (!edit) return;
+    const now = Date.now();
+    const last = lastEditRef.current;
+    if (edit.key === null || edit.key !== last.key || now - last.at > 600) pushUndo(prev);
+    lastEditRef.current = { key: edit.key, at: now };
+    redoStack.current = [];
+    syncHistoryInfo();
+  }, [editorRooms, editorArchitecture, roofBaseRooms, editMode, pushUndo, syncHistoryInfo]);
+
+  const applySnapshot = useCallback(
+    (snap) => {
+      prevSnapRef.current = snap; // so the effect above doesn't record this as a new edit
+      lastEditRef.current = { key: null, at: 0 };
+      setEditorRooms(snap.rooms);
+      setEditorArchitecture(snap.architecture);
+      setRoofBaseRooms(snap.roofBase);
+      setSelectedEditorRoomId((id) => (snap.rooms.some((r) => r.id === id) ? id : null));
+      syncHistoryInfo();
+    },
+    [syncHistoryInfo]
+  );
+
+  const undo = useCallback(() => {
+    if (dragActiveRef.current) return;
+    const snap = undoStack.current.pop();
+    if (!snap) return;
+    redoStack.current.push(latestRef.current);
+    applySnapshot(snap);
+  }, [applySnapshot]);
+
+  const redo = useCallback(() => {
+    if (dragActiveRef.current) return;
+    const snap = redoStack.current.pop();
+    if (!snap) return;
+    undoStack.current.push(latestRef.current);
+    applySnapshot(snap);
+  }, [applySnapshot]);
+
+  // ── Drag-to-move (see RoomDragController) ────────────────────────────────
+  const dragApiRef = useRef(null);
+  const dragStartRef = useRef(null); // { snap, room }
+
+  const handleDragBegin = useCallback(
+    (id) => {
+      const snap = latestRef.current;
+      dragActiveRef.current = true;
+      dragStartRef.current = { snap, room: snap.rooms.find((r) => r.id === id) };
+      setIsDraggingRoom(true);
+    },
+    []
+  );
+
+  const handleDragMove = useCallback((id, cx, cz) => {
+    const startRoom = dragStartRef.current?.room;
+    if (!startRoom) return;
+    setEditorRooms((rooms) => {
+      const room = rooms.find((r) => r.id === id);
+      if (!room) return rooms;
+      const { x, z } = dragTarget(startRoom, rooms, cx, cz);
+      const from = normalizeSpace(startRoom);
+      const backHome = Math.abs(x - from.x) < 1e-6 && Math.abs(z - from.z) < 1e-6;
+      if (!backHome && Math.abs(x - room.x) < 1e-6 && Math.abs(z - room.z) < 1e-6) return rooms;
+      if (backHome && room === startRoom) return rooms;
+      return rooms.map((r) => (r.id === id ? (backHome ? startRoom : placeRoomAt(r, x, z)) : r));
+    });
+  }, []);
+
+  const handleDragEnd = useCallback(() => {
+    dragActiveRef.current = false;
+    setIsDraggingRoom(false);
+    // A drag that ended where it began changed nothing, so it gets no undo step.
+    const start = dragStartRef.current?.snap;
+    if (start && describeEdit(start, latestRef.current)) pushUndo(start);
+    dragStartRef.current = null;
+    lastEditRef.current = { key: null, at: 0 };
+    syncHistoryInfo();
+  }, [pushUndo, syncHistoryInfo]);
+
+  const handleRoomDragStart = useCallback((room, point, nativeEvent) => {
+    setSelectedEditorRoomId(room.id);
+    dragApiRef.current?.start(room.id, room.x, room.z, point, nativeEvent);
+  }, []);
+
+  // Template roofs move and stretch with the rooms under them.
+  const studioArchitecture = useMemo(() => {
+    const roofs = fitRoofsToRooms(editorArchitecture?.roofs, roofBaseRooms, editorRooms);
+    return roofs === (editorArchitecture?.roofs ?? null) ? editorArchitecture : { ...editorArchitecture, roofs };
+  }, [editorArchitecture, roofBaseRooms, editorRooms]);
+
+  // Compared with what is stored, not with the undo list: undoing everything means "saved".
+  const architectureChanged = useMemo(
+    () => Boolean(studioStart) && JSON.stringify(studioArchitecture) !== JSON.stringify(studioStart.architecture),
+    [studioStart, studioArchitecture]
+  );
+  const roomsChanged = useMemo(() => {
+    if (!studioStart || studioStart.rooms === editorRooms) return false;
+    const { creates, updates, deletes } = layoutChanges(studioStart.rooms, editorRooms);
+    return creates.length + updates.length + deletes.length > 0;
+  }, [studioStart, editorRooms]);
+  const hasUnsavedChanges = editMode && (roomsChanged || architectureChanged);
+
+  // Tenant, rent and status are shown from the live records, never from a copy.
+  const studioRooms = useMemo(() => {
+    const live = new Map(units.map((u) => [u.id, u]));
+    return editorRooms.map((room) => {
+      const unit = live.get(room.id);
+      if (!unit) return room;
+      return { ...room, status: unit.status, tenant: unit.tenant, monthly_rent: unit.monthly_rent };
+    });
+  }, [editorRooms, units]);
+
+  // Everyone whose data a template would delete
+  const roomsWithRecords = useMemo(
+    () =>
+      storedUnits
+        .filter((u) => {
+          const { occupied, hasHistory } = unitRecords(u);
+          return occupied || hasHistory;
+        })
+        .map((u) => u.unit_label || "a room")
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
+    [storedUnits]
+  );
+
+  // Warn before closing the tab with unsaved layout edits
+  const closingLosesWork = hasUnsavedChanges || isSaving || syncPending;
+  useEffect(() => {
+    if (!closingLosesWork) return;
+    const warn = (e) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [closingLosesWork]);
+
+  // Tells the app shell, which asks before it switches to another screen or client
+  const reportDirtyRef = useRef(onDirtyChange);
+  useEffect(() => { reportDirtyRef.current = onDirtyChange; });
+  const isDirty = hasUnsavedChanges || (editMode && isSaving);
+  useEffect(() => {
+    if (!isDirty) return;
+    reportDirtyRef.current?.(true);
+    return () => reportDirtyRef.current?.(false);
+  }, [isDirty]);
+
   // Clone the current building's units into local editor state
   const handleEnterEditMode = () => {
+    if (isDraft) return; // nothing to save into until it has a name
     if (onSelectUnit) onSelectUnit(null);
-    setEditorArchitecture(
-      building?.architecture || {
-        floor_height: 2.6,
-        wall_material: wallFinish || "stucco",
-        exterior_color: "#e5dacb",
-        railing_style: "steel_grill",
-        roof_type: "gable",
-      }
-    );
-    setEditorRooms(units.map(u => ({
-      id: u.id,
-      ref: u.ref,
-      unit_label: u.unit_label,
-      floor: u.floor || 1,
-      element_type: u.element_type || "unit",
-      status: u.status || "vacant",
-      monthly_rent: u.monthly_rent || 0,
-      x: u.x ?? 0,
-      z: u.z ?? 0,
-      width: u.width ?? 2.6,
-      depth: u.depth ?? 3.2,
-      bounds: u.bounds || null,
-      height: u.height ?? 2.6,
-      rotation: u.rotation || 0,
-      door_wall: u.door_wall || null,
-      window_style: u.window_style || "standard",
-      roof_type: u.roof_type || 'gable',
-      material_type: u.material_type || 'stucco',
-      texture_url: u.texture_url || null,
-      wall_color: u.wall_color || '#e5dacb',
-      has_balcony: !!u.has_balcony,
-      balcony_side: u.balcony_side || 'S',
-      balcony_depth: u.balcony_depth || 1.0,
-      tenant: u.tenant || null
-    })));
-    setDeletedRoomIds([]);
+    const rooms = storedUnits.map(toEditorRoom);
+    const architecture = { ...DEFAULT_ARCHITECTURE, wall_material: savedWallFinish, ...(building?.architecture || {}) };
+    if (architecture.roofs) architecture.roofs = repairStoredRoofs(architecture.roofs, rooms);
+    sessionRef.current += 1;
+    resetHistory();
+    setEditorRooms(rooms);
+    setRoofBaseRooms(rooms);
+    setEditorArchitecture(architecture);
+    setStudioStart({ rooms, architecture });
+    confirmedStartRef.current = { rooms, architecture };
     setSelectedEditorRoomId(null);
     setEditMode(true);
     if (!hasShownHint.current) {
@@ -1463,241 +1925,440 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
     }
   };
 
-  // Replace current editorRooms with a template or Agent Blueprint JSON
-  const handleApplyBlueprintRooms = (newRooms, newArch = null) => {
-    // Mark any existing persisted units for deletion on save
-    const existingIds = editorRooms
-      .filter(r => !String(r.id).startsWith("new-temp-"))
-      .map(r => r.id);
-    setDeletedRoomIds(prev => [...new Set([...prev, ...existingIds])]);
-    setEditorRooms(newRooms);
-    if (newArch) {
-      setEditorArchitecture(newArch);
+  const leaveStudio = () => {
+    sessionRef.current += 1;
+    setEditMode(false);
+    setSelectedEditorRoomId(null);
+    setHoveredUnitId(null);
+  };
+
+  // Replace every room with a template or pasted blueprint. Resolves to true when it was loaded.
+  const handleApplyBlueprintRooms = async (newRooms, newArch = null) => {
+    if (roomsWithRecords.length > 0) {
+      setNotice({
+        title: "This building has tenants or bills",
+        message: `Loading a template replaces every room, and the records of ${nameRooms(roomsWithRecords)} would be deleted too. Change the layout room by room, or add a new property and load the template there.`,
+      });
+      return false;
     }
+    if (
+      editorRooms.length > 0 &&
+      !(await confirmDialog({
+        title: `Replace ${editorRooms.length === 1 ? "the current room" : `all ${editorRooms.length} rooms`}?`,
+        message: "The template takes the place of the current layout, including its roof and colours. You can undo this until you save.",
+        confirmLabel: "Replace layout",
+      }))
+    ) return false;
+
+    const rooms = newRooms.map((r) => ({ ...r, id: makeRoomId() }));
+    setEditorRooms(rooms);
+    setRoofBaseRooms(rooms);
+    // Roofs drawn for the old rooms would float over the new ones
+    setEditorArchitecture((prev) => (newArch ? { ...DEFAULT_ARCHITECTURE, ...newArch } : { ...prev, roofs: null }));
+    setSelectedEditorRoomId(rooms[0]?.id || null);
+    return true;
+  };
+
+  // Functional update of one room by id (safe inside async code and rapid events)
+  const patchRoom = useCallback((id, patch) => {
+    setEditorRooms((rooms) =>
+      rooms.map((r) =>
+        r.id === id ? (typeof patch === "function" ? patch(r) : { ...r, ...patch }) : r
+      )
+    );
+  }, []);
+
+  const addRooms = (newRooms) => {
+    setEditorRooms((rooms) => [...rooms, ...newRooms]);
     setSelectedEditorRoomId(newRooms[0]?.id || null);
   };
 
+  const targetFloorNow = () => (visibleFloor !== "All" ? visibleFloor : 1);
+
   const handleAddRoom = () => {
-    const newId = `new-temp-${Date.now()}`;
-    const targetFloor = activeFloor !== 'All' ? Number(activeFloor) : 1;
-    const floorRooms = editorRooms.filter(r => r.floor === targetFloor && (!r.element_type || r.element_type === "unit"));
-
-    let maxNum = 0;
-    floorRooms.forEach(r => {
-      const match = (r.unit_label || "").match(/\d+/);
-      if (match) {
-        const num = parseInt(match[0], 10);
-        const seq = num % 100;
-        if (seq > maxNum) maxNum = seq;
-      }
-    });
-
-    const labelNum = String(maxNum + 1).padStart(2, '0');
-    const unitLabel = `Unit ${targetFloor}${labelNum}`;
-
-    const lastRoom = floorRooms[floorRooms.length - 1];
+    const floor = targetFloorNow();
     const W = 3.0, D = 3.0;
-    const x = lastRoom ? lastRoom.x + lastRoom.width / 2 + W / 2 : 0;
-    const z = lastRoom ? lastRoom.z : 0;
-
-    const newRoom = {
-      id: newId,
-      unit_label: unitLabel,
-      floor: targetFloor,
-      element_type: "unit",
-      status: "vacant",
-      monthly_rent: 0,
-      x, z,
-      width: W,
-      depth: D,
-      height: 2.2,
-      roof_type: 'flat',
-      material_type: 'stucco',
-      texture_url: null,
-      wall_color: '#4a5a66',
-      has_balcony: false,
-      balcony_side: 'S',
-      balcony_depth: 1.0,
-      tenant: null
-    };
-
-    setEditorRooms([...editorRooms, newRoom]);
-    setSelectedEditorRoomId(newId);
+    const spot = findFreeSpot(editorRooms, floor, W, D);
+    addRooms([
+      {
+        id: makeRoomId(),
+        unit_label: nextUnitLabel(editorRooms, floor),
+        floor,
+        element_type: "unit",
+        status: "vacant",
+        monthly_rent: 0,
+        x: spot.x,
+        z: spot.z,
+        width: W,
+        depth: D,
+        height: 2.2,
+        roof_type: "flat",
+        material_type: "stucco",
+        texture_url: null,
+        wall_color: "#4a5a66",
+        has_balcony: false,
+        balcony_side: "S",
+        balcony_depth: 1.0,
+        tenant: null,
+      },
+    ]);
   };
 
   const handleAddHallway = () => {
-    const newId = `new-temp-${Date.now()}`;
-    const targetFloor = activeFloor !== 'All' ? Number(activeFloor) : 1;
-    const newCorridor = {
-      id: newId,
-      unit_label: `F${targetFloor} Corridor`,
-      floor: targetFloor,
-      element_type: "balcony_walkway",
-      status: "vacant",
-      monthly_rent: 0,
-      x: 0,
-      z: 2.5,
-      width: 9.0,
-      depth: 1.5,
-      height: 2.2,
-      rotation: 0,
-      roof_type: 'flat',
-      material_type: 'concrete',
-      texture_url: null,
-      wall_color: '#334155',
-      has_balcony: false,
-      balcony_side: 'S',
-      balcony_depth: 1.0,
-      tenant: null
-    };
-    setEditorRooms([...editorRooms, newCorridor]);
-    setSelectedEditorRoomId(newId);
+    const floor = targetFloorNow();
+    const W = 9.0, D = 1.5;
+    const spot = findFreeSpot(editorRooms, floor, W, D);
+    addRooms([
+      {
+        id: makeRoomId(),
+        unit_label: `F${floor} Corridor`,
+        floor,
+        element_type: "balcony_walkway",
+        status: "vacant",
+        monthly_rent: 0,
+        x: spot.x,
+        z: spot.z,
+        width: W,
+        depth: D,
+        height: 2.2,
+        rotation: 0,
+        roof_type: "flat",
+        material_type: "concrete",
+        texture_url: null,
+        wall_color: "#334155",
+        has_balcony: false,
+        balcony_side: "S",
+        balcony_depth: 1.0,
+        tenant: null,
+      },
+    ]);
   };
 
   const handleAddStairwell = () => {
-    const newId = `new-temp-${Date.now()}`;
-    const targetFloor = activeFloor !== 'All' ? Number(activeFloor) : 1;
-    const newStairs = {
-      id: newId,
-      unit_label: `F${targetFloor} Stairs`,
-      floor: targetFloor,
-      element_type: "stairwell",
-      status: "vacant",
-      monthly_rent: 0,
-      x: 6.0,
-      z: 0,
-      width: 2.5,
-      depth: 3.5,
-      height: 2.2,
-      rotation: 0,
-      roof_type: 'flat',
-      material_type: 'concrete',
-      texture_url: null,
-      wall_color: '#475569',
-      has_balcony: false,
-      balcony_side: 'S',
-      balcony_depth: 1.0,
-      tenant: null
-    };
-    setEditorRooms([...editorRooms, newStairs]);
-    setSelectedEditorRoomId(newId);
+    const floor = targetFloorNow();
+    const W = 2.5, D = 3.5;
+    const spot = findFreeSpot(editorRooms, floor, W, D);
+    addRooms([
+      {
+        id: makeRoomId(),
+        unit_label: `F${floor} Stairs`,
+        floor,
+        element_type: "stairwell",
+        status: "vacant",
+        monthly_rent: 0,
+        x: spot.x,
+        z: spot.z,
+        width: W,
+        depth: D,
+        height: 2.2,
+        rotation: 0,
+        roof_type: "flat",
+        material_type: "concrete",
+        texture_url: null,
+        wall_color: "#475569",
+        has_balcony: false,
+        balcony_side: "S",
+        balcony_depth: 1.0,
+        tenant: null,
+      },
+    ]);
   };
 
   const handleAddLShape = () => {
-    const baseId = `new-temp-${Date.now()}`;
-    const wingId = `new-temp-${Date.now() + 1}`;
+    const floor = targetFloorNow();
     const baseW = 3.0, baseD = 3.0;
     const wingW = 3.0, wingD = 1.5;
-
-    const allRooms = editorRooms.filter(r => (r.floor || 1) === 1);
-    const maxX = allRooms.length > 0 ? Math.max(...allRooms.map(r => r.x + r.width / 2)) : -baseW / 2;
-    const originX = maxX + baseW / 2 + 0.5;
-    const originZ = 0;
-
-    const baseRoom = {
-      id: baseId,
-      unit_label: `A${editorRooms.length + 1}`,
-      floor: 1,
+    // Reserve room for the whole L (base + wing) so it never lands on existing rooms
+    const spot = findFreeSpot(editorRooms, floor, baseW + wingW, baseD);
+    const originX = spot.x - wingW / 2;
+    const originZ = spot.z;
+    const base = nextUnitLabel(editorRooms, floor);
+    const baseNum = parseInt(base.replace(/\D/g, ""), 10);
+    const common = {
+      floor,
       element_type: "unit",
       status: "vacant",
       monthly_rent: 0,
-      x: originX,
-      z: originZ,
-      width: baseW,
-      depth: baseD,
       height: 2.2,
-      roof_type: 'flat',
-      material_type: 'stucco',
+      roof_type: "flat",
+      material_type: "stucco",
       texture_url: null,
-      wall_color: '#4a5a66',
+      wall_color: "#4a5a66",
       has_balcony: false,
-      balcony_side: 'S',
+      balcony_side: "S",
       balcony_depth: 1.0,
-      tenant: null
+      tenant: null,
     };
-
-    const wingRoom = {
-      id: wingId,
-      unit_label: `A${editorRooms.length + 2}`,
-      floor: 1,
-      element_type: "unit",
-      status: "vacant",
-      monthly_rent: 0,
-      x: originX + baseW / 2 + wingW / 2,
-      z: (originZ + baseD / 2) - wingD / 2,
-      width: wingW,
-      depth: wingD,
-      height: 2.2,
-      roof_type: 'flat',
-      material_type: 'stucco',
-      texture_url: null,
-      wall_color: '#4a5a66',
-      has_balcony: false,
-      balcony_side: 'S',
-      balcony_depth: 1.0,
-      tenant: null
-    };
-
-    setEditorRooms([...editorRooms, baseRoom, wingRoom]);
-    setSelectedEditorRoomId(baseId);
+    addRooms([
+      {
+        ...common,
+        id: makeRoomId(),
+        unit_label: base,
+        x: originX,
+        z: originZ,
+        width: baseW,
+        depth: baseD,
+      },
+      {
+        ...common,
+        id: makeRoomId(),
+        unit_label: `Unit ${baseNum + 1}`,
+        x: originX + baseW / 2 + wingW / 2,
+        z: originZ + baseD / 2 - wingD / 2,
+        width: wingW,
+        depth: wingD,
+      },
+    ]);
   };
 
-  const handleDeleteRoom = () => {
-    if (!selectedEditorRoomId) return;
-    if (!selectedEditorRoomId.startsWith("new-temp-")) {
-      setDeletedRoomIds([...deletedRoomIds, selectedEditorRoomId]);
+  const explainOccupied = (unit, action) =>
+    setNotice({
+      title: `${unit.unit_label || "This room"} has a tenant`,
+      message: `${action} would take the tenant and their bills out of your records. Move the tenant out first: close the studio, open the unit, and choose Move out.`,
+    });
+
+  const handleDeleteRoom = async () => {
+    const id = selectedEditorRoomId;
+    if (!id) return;
+    const unit = storedUnits.find((u) => u.id === id);
+    const { occupied, hasHistory, bills, pastTenants } = unitRecords(unit);
+    if (occupied) {
+      explainOccupied(unit, "Deleting this room");
+      return;
     }
-    setEditorRooms(editorRooms.filter(r => r.id !== selectedEditorRoomId));
-    setSelectedEditorRoomId(null);
+    if (hasHistory) {
+      const lost = [
+        bills > 0 && `${bills} ${bills === 1 ? "bill" : "bills"}`,
+        pastTenants > 0 && `the history of ${pastTenants} past ${pastTenants === 1 ? "tenant" : "tenants"}`,
+      ].filter(Boolean).join(" and ");
+      const confirmed = await confirmDialog({
+        title: `Delete ${unit.unit_label || "this room"}?`,
+        message: `It is vacant, but ${lost} will be deleted with it once you save. After that it can't be undone.`,
+        confirmLabel: "Delete room",
+        tone: "danger",
+      });
+      if (!confirmed) return;
+    }
+    setEditorRooms((rooms) => rooms.filter((r) => r.id !== id));
+    setSelectedEditorRoomId((current) => (current === id ? null : current));
+  };
+
+  const handleRoleChange = (role) => {
+    const unit = storedUnits.find((u) => u.id === selectedEditorRoomId);
+    // Only rentable rooms appear in the lists, so the tenant would disappear with the role.
+    if (role !== "unit" && unitRecords(unit).occupied) {
+      explainOccupied(unit, "Turning it into a shared space");
+      return;
+    }
+    patchRoom(selectedEditorRoomId, { element_type: role });
+  };
+
+  const handleDuplicateRoom = () => {
+    const src = studioRooms.find((r) => r.id === selectedEditorRoomId);
+    if (!src) return;
+    const copy = duplicateRoom(src, editorRooms, {
+      makeId: makeRoomId,
+      label:
+        !src.element_type || src.element_type === "unit"
+          ? nextUnitLabel(editorRooms, Number(src.floor) || 1)
+          : `${src.unit_label || "Space"} copy`,
+    });
+    addRooms([copy]);
+  };
+
+  // Clone every room on the visible floor up onto the next floor (stacked plan)
+  const handleCopyFloorUp = async () => {
+    const from = targetFloorNow();
+    const to = from + 1;
+    if (
+      editorRooms.some((r) => (Number(r.floor) || 1) === to) &&
+      !(await confirmDialog({
+        title: `Floor ${to} already has rooms`,
+        message: `Add copies of floor ${from} on top of them?`,
+        confirmLabel: "Add copies",
+      }))
+    ) return;
+    const copies = copyFloor(studioRooms, from, to, makeRoomId);
+    if (copies.length === 0) return;
+    addRooms(copies);
+    setActiveFloor(to);
   };
 
   const handleNudge = (dx, dz) => {
-    if (!selectedEditorRoomId) return;
+    const id = selectedEditorRoomId;
+    if (!id) return;
     setEditorRooms((rooms) =>
-      rooms.map((r) => {
-        if (r.id !== selectedEditorRoomId) return r;
-        const nx = Math.round(((r.x || 0) + dx) * 10) / 10;
-        const nz = Math.round(((r.z || 0) + dz) * 10) / 10;
-        return { ...r, x: nx, z: nz };
-      })
+      rooms.map((r) => (r.id === id ? moveRoom(r, dx, dz) : r))
     );
   };
 
   const handleSave = async () => {
+    if (isSaving || dragActiveRef.current) return;
+    if (!hasUnsavedChanges) {
+      leaveStudio();
+      if (!syncPending) toast.info("Nothing was changed, so there was nothing to save.");
+      return;
+    }
+
+    const session = sessionRef.current;
+    const sentState = latestRef.current;
+    const saved = { rooms: editorRooms, architecture: studioArchitecture };
+    let waiting = false;
+    let waitingToast = null;
+    const sameSession = () => sessionRef.current === session;
+
+    setIsSaving(true);
+    if (saveErrorToast.current) dismissToast(saveErrorToast.current);
+    // Without internet this request only finishes after reconnecting, so stop blocking the
+    // studio and say what is going on.
+    const timer = setTimeout(() => {
+      waiting = true;
+      setIsSaving(false);
+      setSyncPending(true);
+      if (sameSession()) setStudioStart(saved);
+      waitingToast = toast.info(
+        "No connection right now. The layout will be saved as soon as you're back online. Keep this page open until then.",
+        { duration: 0 }
+      );
+    }, navigator.onLine === false ? 0 : SAVE_PATIENCE_MS);
+
     try {
-      if (onSaveLayout) {
-        await onSaveLayout(editorRooms, deletedRoomIds, editorArchitecture);
+      const { missing, kept } = await onSaveLayout({
+        startRooms: studioStart.rooms,
+        rooms: saved.rooms,
+        architecture: architectureChanged ? saved.architecture : null,
+      });
+      clearTimeout(timer);
+
+      if (sameSession()) {
+        confirmedStartRef.current = saved;
+        const latest = latestRef.current;
+        const editedSince = latest.rooms !== sentState.rooms || latest.architecture !== sentState.architecture;
+        // An edit that slipped in while saving, or work continued offline: stay in the studio.
+        if (!waiting && !editedSince) leaveStudio();
+        else if (!waiting) setStudioStart(saved);
+        toast(!waiting && editedSince ? "Layout saved, except for the change you made while it was saving." : "Layout saved");
+      } else {
+        toast("Layout saved");
       }
-      setOptimisticUnits(editorRoomsToUnits(editorRooms));
-      setEditMode(false);
-      setSaveToast(true);
-      setTimeout(() => setSaveToast(false), 2500);
-      setTimeout(() => setOptimisticUnits(null), 4000);
+      if (missing.length > 0) {
+        toast.info(`${nameRooms(missing)} ${missing.length === 1 ? "was" : "were"} removed on another device, so changes there were not saved.`);
+      }
+      if (kept.length > 0) {
+        toast.info(`${nameRooms(kept)} got a tenant in the meantime and ${kept.length === 1 ? "was" : "were"} not deleted.`, { duration: 0 });
+      }
     } catch (err) {
+      clearTimeout(timer);
       console.error("Failed to save layout:", err);
-      alert("Failed to save layout, check console.");
+      // Nothing was stored, so everything since the last successful save still has to be sent.
+      if (sameSession()) setStudioStart(confirmedStartRef.current);
+      saveErrorToast.current = toast.error(
+        err?.code === "permission-denied"
+          ? "You don't have permission to save this layout. Nothing was changed."
+          : sameSession()
+            ? "The layout wasn't saved. Your edits are still here, so try again."
+            : "The layout wasn't saved. Please open the studio and make the changes again."
+      );
+    } finally {
+      if (waitingToast) dismissToast(waitingToast);
+      setIsSaving(false);
+      setSyncPending(false);
     }
   };
 
-  const [uploadingTexture, setUploadingTexture] = useState(false);
-
-  const handleTextureUpload = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file || !selectedEditorRoomId) return;
-    setUploadingTexture(true);
-    try {
-      const url = await uploadFile(`buildings/${building?.id}/textures/${selectedEditorRoomId}_${Date.now()}`, file);
-      setEditorRooms(editorRooms.map(r => r.id === selectedEditorRoomId ? { ...r, texture_url: url, material_type: 'custom' } : r));
-    } catch (err) {
-      console.error("Upload failed", err);
-      alert("Failed to upload texture");
-    } finally {
-      setUploadingTexture(false);
-      e.target.value = null;
-    }
+  const handleDiscard = async () => {
+    if (
+      hasUnsavedChanges &&
+      !(await confirmDialog({
+        title: "Discard your changes?",
+        message: "Everything you changed since the last save will be lost. This can't be undone.",
+        confirmLabel: "Discard changes",
+        cancelLabel: "Keep editing",
+        tone: "danger",
+      }))
+    ) return;
+    leaveStudio();
   };
 
   const selectedRoom = editorRooms.find(r => r.id === selectedEditorRoomId);
+  // Every floor in use plus one more to build upwards
+  const floorChoices = Array.from({ length: Math.max(1, ...floorList) + 1 }, (_, i) => i + 1);
+
+  // ── Studio keyboard shortcuts ────────────────────────────────────────────
+  // Handlers change every render, so the listener reads them from a ref.
+  const shortcutActions = useRef({});
+  useEffect(() => {
+    shortcutActions.current = {
+      save: handleSave,
+      remove: handleDeleteRoom,
+      duplicate: handleDuplicateRoom,
+      nudge: handleNudge,
+      undo,
+      redo,
+      deselect: () => setSelectedEditorRoomId(null),
+    };
+  });
+
+  const anyModalOpen =
+    showBuilderGuide || showBlueprintModal || showSiteFacadeModal || showSetupCard;
+
+  useEffect(() => {
+    if (!editMode || anyModalOpen || isSaving) return;
+    const onKey = (e) => {
+      // A question from this screen or from the app shell is open on top
+      if (document.querySelector('[aria-modal="true"]')) return;
+      const el = e.target;
+      const tag = el?.tagName;
+      const isInput = tag === "INPUT" && !["checkbox", "range"].includes(el.type);
+      const typing = isInput || tag === "TEXTAREA" || el?.isContentEditable;
+      // These use the plain arrow keys themselves, but Ctrl+Z means nothing to them
+      const usesKeys = typing || tag === "SELECT" || (tag === "INPUT" && el.type === "range");
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      const a = shortcutActions.current;
+
+      if (mod && key === "s") {
+        e.preventDefault();
+        // Leaving the field stores what was typed; the save then runs with it.
+        el?.blur?.();
+        setTimeout(() => shortcutActions.current.save(), 0);
+        return;
+      }
+      if (typing) return;
+      if (mod && key === "z") {
+        e.preventDefault();
+        if (e.shiftKey) a.redo();
+        else a.undo();
+        return;
+      }
+      if (mod && key === "y") {
+        e.preventDefault();
+        a.redo();
+        return;
+      }
+      if (mod && key === "d") {
+        e.preventDefault();
+        a.duplicate();
+        return;
+      }
+      if (mod || usesKeys) return;
+      if (key === "escape") {
+        a.deselect();
+      } else if (key === "delete" || key === "backspace") {
+        e.preventDefault();
+        a.remove();
+      } else if (key.startsWith("arrow")) {
+        e.preventDefault();
+        const step = e.shiftKey ? 2 : 0.5;
+        if (key === "arrowleft") a.nudge(-step, 0);
+        else if (key === "arrowright") a.nudge(step, 0);
+        else if (key === "arrowup") a.nudge(0, -step);
+        else if (key === "arrowdown") a.nudge(0, step);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [editMode, anyModalOpen, isSaving]);
 
   return (
     <div className="w-full h-full bg-[#0b0f13] relative font-sans">
@@ -1717,8 +2378,9 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
           {/* ── AGENT BLUEPRINT & PRESETS MODAL ──────────────────────────── */}
           {showBlueprintModal && (
             <BlueprintImportModal
-              building={building}
-              editorRooms={editorRooms}
+              building={{ ...building, architecture: studioArchitecture }}
+              editorRooms={studioRooms}
+              blockedRooms={roomsWithRecords}
               onApplyRooms={handleApplyBlueprintRooms}
               onClose={() => setShowBlueprintModal(false)}
             />
@@ -1727,30 +2389,44 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
           {/* ── REAL PHOTO FACADE & STREET CONTEXT MODAL ─────────────────── */}
           <SiteAndFacadeModal
             isOpen={showSiteFacadeModal}
-            onClose={() => setShowSiteFacadeModal(false)}
+            onClose={closeSiteDialog}
             facadePhotos={facadePhotos}
             setFacadePhotos={setFacadePhotos}
             facadeOpacity={facadeOpacity}
             setFacadeOpacity={setFacadeOpacity}
             autoXRayOnSelect={autoXRayOnSelect}
             setAutoXRayOnSelect={setAutoXRayOnSelect}
-            wallFinish={wallFinish}
-            setWallFinish={setWallFinish}
+            wallFinish={editMode ? editorArchitecture?.wall_material : wallDraft || savedWallFinish}
+            setWallFinish={(finish) =>
+              editMode
+                ? setEditorArchitecture((prev) => ({ ...prev, wall_material: finish }))
+                : setWallDraft(finish)
+            }
             siteContext={siteContext}
             setSiteContext={setSiteContext}
             onPersistSiteAndFacade={handlePersistSiteAndFacade}
             isSaving={savingSiteFacade}
           />
 
-          {/* ── SAVE SUCCESS TOAST ────────────────────────────────────────── */}
-          {saveToast && (
-            <div className="absolute top-16 left-1/2 -translate-x-1/2 z-40 pointer-events-none animate-fade-down">
-              <div className="pointer-events-auto flex items-center gap-2.5 bg-emerald-700 border border-emerald-500 shadow-2xl text-white rounded-2xl px-5 py-2.5 text-[13px] font-bold font-['Manrope']">
-                <Check size={15} className="text-white shrink-0" />
-                <span>Layout saved successfully!</span>
-              </div>
-            </div>
-          )}
+          {/* ── Explains why something can't be done ──────────────────────── */}
+          <Dialog
+            open={Boolean(notice)}
+            role="alertdialog"
+            size="sm"
+            title={notice?.title}
+            onClose={() => setNotice(null)}
+            footer={
+              <button type="button" className={BUTTON.primary} data-autofocus="" onClick={() => setNotice(null)}>
+                OK
+              </button>
+            }
+          >
+            <p className="text-[14px] leading-relaxed text-zinc-700">{notice?.message}</p>
+          </Dialog>
+
+          {/* Edits made during a save would be lost when the studio closes. handleSave takes
+              this away again after a few seconds without a connection. */}
+          {isSaving && <div className="absolute inset-0 z-40 cursor-wait" aria-hidden="true" />}
 
           {/* ── FIRST-ENTRY STUDIO HINT BANNER ───────────────────────────── */}
           {editMode && showFirstEntryHint && (
@@ -1758,7 +2434,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
               <div className="pointer-events-auto flex items-center gap-3 hud-surface rounded-2xl px-4 py-2.5 border-[#2270b8]/60">
                 <Info size={15} className="text-[#479de9] shrink-0" />
                 <span className="text-[12.5px] text-[#f0f6fc] font-medium font-['Manrope']">
-                  Click any room to edit · Drag or nudge to align · Try &quot;AI Blueprint&quot; in the top bar!
+                  Click a room to edit · Drag it to move (snaps to 0.5 m) · Arrow keys nudge · Ctrl+Z undoes
                 </span>
                 <button
                   onClick={() => { setShowFirstEntryHint(false); setShowBuilderGuide(true); }}
@@ -1830,7 +2506,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                 </div>
               ) : (
                 <div className="rounded-xl border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-[10.5px] font-bold uppercase tracking-[0.06em] text-amber-300 font-['Sora'] whitespace-nowrap">
-                  Studio Mode
+                  {hasUnsavedChanges ? "Studio · Unsaved" : syncPending ? "Waiting for internet" : "Studio Mode"}
                 </div>
               )}
             </div>
@@ -1884,7 +2560,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
               {!editMode && (
                 <button
                   type="button"
-                  onClick={() => setViewMode("2d")}
+                  onClick={openPlanView}
                   title="2D Interactive Floorplan Blueprint"
                   className={`press-scale flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11.5px] font-bold font-['Manrope'] cursor-pointer ${
                     viewMode === "2d"
@@ -1913,7 +2589,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                     type="text"
                     aria-label="Search tenant or unit"
                     value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onChange={(e) => handleSearchChange(e.target.value)}
                     placeholder="Find unit or tenant..."
                     className="bg-transparent outline-none text-[12px] text-[#f0f6fc] placeholder-[#8b949e] w-32 sm:w-40 font-['Manrope']"
                   />
@@ -2002,7 +2678,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
               {viewMode === "3d" && (
                 <button
                   type="button"
-                  onClick={() => setShowSiteFacadeModal(true)}
+                  onClick={openSiteDialog}
                   title="Configure Front/Back/Side Facade Photos, Wall Finish & Street Landmarks"
                   className="press-scale flex items-center gap-1.5 hud-surface hover:border-[#479de9]/50 text-[#f0f6fc] px-3 py-2 rounded-2xl text-[11.5px] font-bold font-['Manrope'] cursor-pointer"
                 >
@@ -2025,6 +2701,27 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                 <div className="flex items-center gap-1.5 hud-surface rounded-2xl p-1">
                   <button
                     type="button"
+                    onClick={undo}
+                    disabled={historyInfo.undo === 0}
+                    aria-label="Undo"
+                    title="Undo (Ctrl+Z)"
+                    className="press-scale flex items-center text-[#8b949e] enabled:hover:text-white enabled:hover:bg-white/[0.08] disabled:opacity-30 disabled:cursor-not-allowed p-1.5 rounded-xl cursor-pointer"
+                  >
+                    <Undo2 size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={redo}
+                    disabled={historyInfo.redo === 0}
+                    aria-label="Redo"
+                    title="Redo (Ctrl+Shift+Z)"
+                    className="press-scale flex items-center text-[#8b949e] enabled:hover:text-white enabled:hover:bg-white/[0.08] disabled:opacity-30 disabled:cursor-not-allowed p-1.5 rounded-xl cursor-pointer"
+                  >
+                    <Redo2 size={14} />
+                  </button>
+                  <div className="h-4 w-px bg-[#262f38]" />
+                  <button
+                    type="button"
                     onClick={() => setShowBlueprintModal(true)}
                     title="Load a multi-story architectural template or paste an Agent Blueprint JSON"
                     className="press-scale flex items-center gap-1.5 bg-[#0b3860] border border-[#479de9]/40 hover:bg-[#154e83] text-white px-3 py-1.5 rounded-xl text-[11.5px] font-bold font-['Manrope'] cursor-pointer"
@@ -2044,7 +2741,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                   <div className="h-4 w-px bg-[#262f38]" />
                   <button
                     type="button"
-                    onClick={() => setEditMode(false)}
+                    onClick={handleDiscard}
                     title="Discard unsaved changes and return to viewing mode"
                     className="press-scale flex items-center gap-1 text-[#8b949e] hover:text-white hover:bg-white/[0.08] px-2.5 py-1.5 rounded-xl text-[11.5px] font-semibold font-['Manrope'] cursor-pointer"
                   >
@@ -2054,11 +2751,12 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                   <button
                     type="button"
                     onClick={handleSave}
-                    title="Save all layout & architectural changes"
-                    className="press-scale flex items-center gap-1 bg-[#2270b8] hover:bg-[#3186d6] text-white px-3 py-1.5 rounded-xl text-[11.5px] font-bold font-['Manrope'] shadow-md cursor-pointer"
+                    disabled={isSaving}
+                    title="Save all layout & architectural changes (Ctrl+S)"
+                    className="press-scale flex items-center gap-1 bg-[#2270b8] enabled:hover:bg-[#3186d6] disabled:opacity-70 disabled:cursor-wait text-white px-3 py-1.5 rounded-xl text-[11.5px] font-bold font-['Manrope'] shadow-md cursor-pointer"
                   >
-                    <Check size={13} />
-                    <span>Save Layout</span>
+                    {isSaving ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                    <span>{isSaving ? "Saving…" : "Save Layout"}</span>
                   </button>
                 </div>
               )}
@@ -2198,24 +2896,26 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                             <div className="flex items-center gap-1 shrink-0">
                               <button
                                 type="button"
-                                title="Rotate 90° clockwise"
-                                onClick={() => {
-                                  const cur = selectedRoom.rotation || 0;
-                                  setEditorRooms(
-                                    editorRooms.map((r) =>
-                                      r.id === selectedEditorRoomId
-                                        ? { ...r, rotation: (cur + 90) % 360 }
-                                        : r
-                                    )
-                                  );
-                                }}
+                                title="Rotate 90° (swap width and depth)"
+                                aria-label="Rotate 90 degrees"
+                                onClick={() => patchRoom(selectedEditorRoomId, rotateRoom90)}
                                 className="press-scale text-[#479de9] bg-[#2270b8]/15 hover:bg-[#2270b8]/25 p-2 rounded-xl border border-[#2270b8]/30 cursor-pointer"
                               >
                                 <RotateCw size={13.5} />
                               </button>
                               <button
                                 type="button"
-                                title="Delete space from layout"
+                                title="Duplicate space (Ctrl+D)"
+                                aria-label="Duplicate space"
+                                onClick={handleDuplicateRoom}
+                                className="press-scale text-[#479de9] bg-[#2270b8]/15 hover:bg-[#2270b8]/25 p-2 rounded-xl border border-[#2270b8]/30 cursor-pointer"
+                              >
+                                <Copy size={13.5} />
+                              </button>
+                              <button
+                                type="button"
+                                title="Delete space (Del)"
+                                aria-label="Delete space"
                                 onClick={handleDeleteRoom}
                                 className="press-scale text-rose-400 bg-rose-500/15 hover:bg-rose-500/25 p-2 rounded-xl border border-rose-500/30 cursor-pointer"
                               >
@@ -2231,18 +2931,12 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                             <select
                               className="w-full bg-[#0b0f13] border border-[#262f38] rounded-xl px-2.5 py-1.5 text-[12px] font-semibold text-[#f0f6fc] outline-none focus:border-[#2270b8]"
                               value={selectedRoom.element_type || "unit"}
-                              onChange={(e) =>
-                                setEditorRooms(
-                                  editorRooms.map((r) =>
-                                    r.id === selectedEditorRoomId
-                                      ? { ...r, element_type: e.target.value }
-                                      : r
-                                  )
-                                )
-                              }
+                              onChange={(e) => handleRoleChange(e.target.value)}
                             >
                               <option value="unit">Rentable Room / Unit</option>
-                              <option value="common_area">Lobby / Common Amenity</option>
+                              <option value="lobby">Lobby / Entrance</option>
+                              <option value="common_area">Shared Room / Amenity</option>
+                              <option value="porch">Porch / Open Terrace</option>
                               <option value="balcony_walkway">Exterior Walk-Up Corridor</option>
                               <option value="hallway">Interior Hallway / Corridor</option>
                               <option value="stairwell">3D Stairwell Core</option>
@@ -2322,10 +3016,9 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                                   )
                                 }
                               >
-                                <option value={1}>Floor 1</option>
-                                <option value={2}>Floor 2</option>
-                                <option value={3}>Floor 3</option>
-                                <option value={4}>Floor 4</option>
+                                {floorChoices.map((f) => (
+                                  <option key={f} value={f}>Floor {f}</option>
+                                ))}
                               </select>
                             </div>
                             <div>
@@ -2359,68 +3052,26 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                               <label className="block text-[10px] font-bold uppercase tracking-[0.06em] text-[#8b949e] mb-1 font-['Manrope']">
                                 Width (m)
                               </label>
-                              <input
-                                type="number"
-                                step="0.2"
-                                min="1.0"
-                                max="24.0"
-                                value={Number(selectedRoom.width || 3.0)}
-                                onChange={(e) => {
-                                  const w = Math.max(1.0, parseFloat(e.target.value) || 3.0);
-                                  setEditorRooms(
-                                    editorRooms.map((r) => {
-                                      if (r.id !== selectedEditorRoomId) return r;
-                                      const cx = Number(r.x || 0);
-                                      const cz = Number(r.z || 0);
-                                      const d = Number(r.depth || 3.4);
-                                      return {
-                                        ...r,
-                                        width: w,
-                                        bounds: [
-                                          Number((cx - w / 2).toFixed(3)),
-                                          Number((cz - d / 2).toFixed(3)),
-                                          Number((cx + w / 2).toFixed(3)),
-                                          Number((cz + d / 2).toFixed(3)),
-                                        ],
-                                      };
-                                    })
-                                  );
-                                }}
-                                className="w-full bg-[#0b0f13] border border-[#262f38] rounded-xl px-2.5 py-1.5 text-[12px] font-['Sora'] tabular-nums text-[#f0f6fc] outline-none focus:border-[#2270b8]"
+                              <NumberField
+                                key={selectedEditorRoomId}
+                                value={normalizeSpace(selectedRoom).width}
+                                min={MIN_SIZE}
+                                max={MAX_SIZE}
+                                step={0.2}
+                                onCommit={(w) => patchRoom(selectedEditorRoomId, (r) => resizeRoom(r, { width: w }))}
                               />
                             </div>
                             <div>
                               <label className="block text-[10px] font-bold uppercase tracking-[0.06em] text-[#8b949e] mb-1 font-['Manrope']">
                                 Depth (m)
                               </label>
-                              <input
-                                type="number"
-                                step="0.2"
-                                min="1.0"
-                                max="24.0"
-                                value={Number(selectedRoom.depth || 3.4)}
-                                onChange={(e) => {
-                                  const d = Math.max(1.0, parseFloat(e.target.value) || 3.4);
-                                  setEditorRooms(
-                                    editorRooms.map((r) => {
-                                      if (r.id !== selectedEditorRoomId) return r;
-                                      const cx = Number(r.x || 0);
-                                      const cz = Number(r.z || 0);
-                                      const w = Number(r.width || 3.0);
-                                      return {
-                                        ...r,
-                                        depth: d,
-                                        bounds: [
-                                          Number((cx - w / 2).toFixed(3)),
-                                          Number((cz - d / 2).toFixed(3)),
-                                          Number((cx + w / 2).toFixed(3)),
-                                          Number((cz + d / 2).toFixed(3)),
-                                        ],
-                                      };
-                                    })
-                                  );
-                                }}
-                                className="w-full bg-[#0b0f13] border border-[#262f38] rounded-xl px-2.5 py-1.5 text-[12px] font-['Sora'] tabular-nums text-[#f0f6fc] outline-none focus:border-[#2270b8]"
+                              <NumberField
+                                key={selectedEditorRoomId}
+                                value={normalizeSpace(selectedRoom).depth}
+                                min={MIN_SIZE}
+                                max={MAX_SIZE}
+                                step={0.2}
+                                onCommit={(d) => patchRoom(selectedEditorRoomId, (r) => resizeRoom(r, { depth: d }))}
                               />
                             </div>
                           </div>
@@ -2455,7 +3106,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                               </label>
                               <select
                                 className="w-full bg-[#0b0f13] border border-[#262f38] rounded-xl px-2 py-1.5 text-[12px] text-[#f0f6fc] outline-none focus:border-[#2270b8]"
-                                value={selectedRoom.material_type || "stucco"}
+                                value={/brick/.test(selectedRoom.material_type || "") ? "dark_brick" : "stucco"}
                                 onChange={(e) =>
                                   setEditorRooms(
                                     editorRooms.map((r) =>
@@ -2589,12 +3240,9 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                             setEditorArchitecture((prev) => ({
                               ...(prev || {}),
                               roof_type: newType,
-                              roofs:
-                                Array.isArray(prev?.roofs) && prev.roofs.length > 0
-                                  ? prev.roofs.map((r, idx) =>
-                                      idx === 0 ? { ...r, type: newType } : r
-                                    )
-                                  : undefined,
+                              roofs: prev?.roofs?.length
+                                ? prev.roofs.map((r, idx) => (idx === 0 ? { ...r, type: newType } : r))
+                                : null,
                             }));
                           }}
                         >
@@ -2616,12 +3264,9 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                             setEditorArchitecture((prev) => ({
                               ...(prev || {}),
                               roof_material: newMat,
-                              roofs:
-                                Array.isArray(prev?.roofs) && prev.roofs.length > 0
-                                  ? prev.roofs.map((r, idx) =>
-                                      idx === 0 ? { ...r, material: newMat } : r
-                                    )
-                                  : undefined,
+                              roofs: prev?.roofs?.length
+                                ? prev.roofs.map((r) => ({ ...r, material: newMat }))
+                                : null,
                             }));
                           }}
                         >
@@ -2640,10 +3285,9 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                         </label>
                         <select
                           className="w-full bg-[#0b0f13] border border-[#262f38] rounded-xl px-2 py-1.5 text-[12px] font-semibold text-[#f0f6fc] outline-none focus:border-[#2270b8]"
-                          value={editorArchitecture?.wall_material || wallFinish || "concrete"}
+                          value={editorArchitecture?.wall_material || "stucco"}
                           onChange={(e) => {
                             const val = e.target.value;
-                            setWallFinish(val);
                             setEditorArchitecture((prev) => ({
                               ...(prev || {}),
                               wall_material: val,
@@ -2662,7 +3306,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                         </label>
                         <select
                           className="w-full bg-[#0b0f13] border border-[#262f38] rounded-xl px-2 py-1.5 text-[12px] font-semibold text-[#f0f6fc] outline-none focus:border-[#2270b8]"
-                          value={editorArchitecture?.railing_style || "glass"}
+                          value={editorArchitecture?.railing_style === "glass" ? "glass" : "steel_grill"}
                           onChange={(e) => {
                             const val = e.target.value;
                             setEditorArchitecture((prev) => ({
@@ -2782,18 +3426,21 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
               {floorList.length > 1 && (
                 <>
                   <div className="flex items-center gap-0.5 rounded-xl bg-[#0b0f13]/70 p-0.5 border border-[#262f38]/80">
-                    {["All", ...floorList].map((f) => (
+                    {(isPlanView ? floorList : ["All", ...floorList]).map((f) => (
                       <button
                         key={f}
                         type="button"
-                        onClick={() => setActiveFloor(f)}
+                        aria-pressed={(isPlanView ? shownPlanFloor : visibleFloor) === f}
+                        onClick={() => (isPlanView ? setPlanFloor(f) : setActiveFloor(f))}
                         title={
                           f === "All"
                             ? "View all floors stacked"
-                            : `Isolate Floor ${f} (opens cutaway interior)`
+                            : isPlanView
+                              ? `Show the plan of floor ${f}`
+                              : `Isolate Floor ${f} (opens cutaway interior)`
                         }
                         className={`press-scale px-2.5 py-1.5 rounded-lg text-[11px] font-bold font-['Sora'] tabular-nums cursor-pointer ${
-                          activeFloor === f
+                          (isPlanView ? shownPlanFloor : visibleFloor) === f
                             ? "bg-[#2270b8] text-white shadow-sm"
                             : "text-[#8b949e] hover:text-[#f0f6fc] hover:bg-white/[0.06]"
                         }`}
@@ -2840,6 +3487,14 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                     className="press-scale flex items-center gap-1 bg-[#0b0f13] hover:bg-white/[0.08] border border-[#262f38] text-[#f0f6fc] px-2.5 py-1.5 rounded-xl text-[11px] font-semibold font-['Manrope'] cursor-pointer whitespace-nowrap"
                   >
                     <CopyPlus size={12.5} /> L-Wing
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyFloorUp}
+                    title="Copy every room on the shown floor onto the floor above"
+                    className="press-scale flex items-center gap-1 bg-[#0b0f13] hover:bg-white/[0.08] border border-[#262f38] text-[#f0f6fc] px-2.5 py-1.5 rounded-xl text-[11px] font-semibold font-['Manrope'] cursor-pointer whitespace-nowrap"
+                  >
+                    <Layers size={12.5} /> Copy floor up
                   </button>
                 </div>
               ) : (
@@ -2926,11 +3581,11 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
 
           {viewMode === "2d" && !editMode ? (
             <Blueprint2DView
-              units={optimisticUnits || units}
+              units={units}
               tickets={tickets}
               selectedUnitId={selectedUnitId}
               onSelectUnit={onSelectUnit}
-              activeFloor={activeFloor}
+              activeFloor={shownPlanFloor}
               searchQuery={searchQuery}
               statusFilter={statusFilter}
               hoveredUnitId={hoveredUnitId}
@@ -2994,12 +3649,12 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
 
                 {!editMode ? (
                   <Building
-                    building={building}
-                    units={optimisticUnits || units}
+                    building={viewBuilding}
+                    units={units}
                     tickets={tickets}
                     selectedUnitId={selectedUnitId}
                     onSelectUnit={onSelectUnit}
-                    activeFloor={activeFloor}
+                    activeFloor={visibleFloor}
                     searchQuery={searchQuery}
                     statusFilter={statusFilter}
                     pinMode={pinMode}
@@ -3008,7 +3663,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                     isOrbiting={isOrbiting}
                     isLowPower={perfProfile.isLowPower}
                     cutawayMode={cutawayMode}
-                    wallFinish={wallFinish}
+                    wallFinish={wallDraft || savedWallFinish}
                     facadePhotos={facadePhotos}
                     facadeOpacity={facadeOpacity}
                     autoXRayOnSelect={autoXRayOnSelect}
@@ -3021,13 +3676,13 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                   <Building
                     building={{
                       ...(building || {}),
-                      architecture: editorArchitecture,
+                      architecture: studioArchitecture,
                     }}
-                    units={editorRooms}
+                    units={studioRooms}
                     tickets={tickets}
                     selectedUnitId={selectedEditorRoomId}
                     onSelectUnit={(u) => setSelectedEditorRoomId(u?.id || null)}
-                    activeFloor={activeFloor}
+                    activeFloor={visibleFloor}
                     searchQuery=""
                     statusFilter="all"
                     pinMode={pinMode}
@@ -3036,24 +3691,25 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                     isOrbiting={isOrbiting}
                     isLowPower={perfProfile.isLowPower}
                     cutawayMode={cutawayMode}
-                    wallFinish={editorArchitecture?.wall_material || wallFinish}
+                    wallFinish={editorArchitecture?.wall_material}
                     facadePhotos={facadePhotos}
                     facadeOpacity={facadeOpacity}
                     autoXRayOnSelect={false}
                     siteContext={siteContext}
                     buildingAddress={building?.address || ""}
                     isEditMode={true}
+                    onRoomDragStart={handleRoomDragStart}
                   />
                 )}
 
                 {shellMode && (
                   <ShellErrorBoundary
-                    url={activeShell.url}
+                    url={shellFileUrl}
                     onError={handleShellError}
                   >
                     <Suspense fallback={null}>
                       <RealBuildingShell
-                        url={activeShell.url}
+                        url={shellFileUrl}
                         transform={activeShell}
                         opacity={shellMode === "xray" ? 0.22 : 1}
                         clipHeight={shellClipHeight}
@@ -3073,6 +3729,15 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                   cameraPreset={cameraPreset}
                 />
 
+                {editMode && (
+                  <RoomDragController
+                    apiRef={dragApiRef}
+                    onBegin={handleDragBegin}
+                    onMove={handleDragMove}
+                    onEnd={handleDragEnd}
+                  />
+                )}
+
                 <OrbitControls
                   makeDefault
                   target={[0, 1.4, 0]}
@@ -3085,6 +3750,10 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                   rotateSpeed={perfProfile.isLowPower ? 0.85 : 1.0}
                   touches={{ ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN }}
                   screenSpacePanning={false}
+                  // While the mouse is over a room in the studio, left-drag moves the room, so
+                  // rotate/pan pause (zoom stays on). Touch has no hover and keeps orbiting.
+                  enableRotate={!(editMode && (isDraggingRoom || hoveredUnitId))}
+                  enablePan={!(editMode && (isDraggingRoom || hoveredUnitId))}
                   onStart={() => setIsOrbiting(true)}
                   onEnd={() => setIsOrbiting(false)}
                 />
@@ -3102,8 +3771,21 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
               unitBounds={shellUnitBounds}
               isSaving={savingShell}
               onSave={() => persistShell(shellDraft)}
-              onRemove={() => {
-                setShellDraft(null);
+              onRemove={async () => {
+                if (!building?.shell_model) {
+                  discardShellUpload();
+                  setShellDraft(null);
+                  return;
+                }
+                if (
+                  !(await confirmDialog({
+                    title: "Remove the building model?",
+                    message: "The 3D file is deleted. Your rooms and tenants are not affected.",
+                    confirmLabel: "Remove model",
+                    tone: "danger",
+                  }))
+                ) return;
+                discardShellUpload();
                 persistShell(null);
               }}
               onClose={closeShellPanel}
@@ -3111,7 +3793,7 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
           )}
 
           {/* ── Empty State Callout when 0 rooms created in 3D ── */}
-          {units.length === 0 && !editMode && viewMode === "3d" && (
+          {units.length === 0 && !editMode && viewMode === "3d" && !showSetupCard && (
             <div className="absolute inset-0 z-20 flex flex-col items-center justify-center pointer-events-none p-6 text-center">
               <div className="pointer-events-auto max-w-md rounded-2xl bg-zinc-900 border border-white/10 p-6 shadow-2xl space-y-3">
                 <div className="h-12 w-12 mx-auto rounded-2xl bg-[#2270b8]/20 border border-[#2270b8]/30 flex items-center justify-center text-[#479de9]">
@@ -3199,6 +3881,12 @@ export default function Visualizer3D({ building, units, selectedUnitId, onSelect
                       onChange={e => setSetupAddress(e.target.value)}
                     />
                   </div>
+
+                  {setupError && (
+                    <p role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-[12.5px] font-semibold text-rose-200">
+                      {setupError}
+                    </p>
+                  )}
 
                   <div className="pt-2 flex gap-3">
                     <button

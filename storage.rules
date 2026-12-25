@@ -1,14 +1,45 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
-    // Each user's files live under their uid prefix
-    match /users/{userId}/{allPaths=**} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+    // Same access rules as firestore.rules. Two database lookups per request is the limit here:
+    // one for the membership, one for the building.
+    // docs/ROLLOUT.md explains when this may briefly be false. It must be true otherwise.
+    function membershipRequired() { return true; }
+
+    function signedIn() { return request.auth != null; }
+    function isAdmin() { return signedIn() && request.auth.uid in ['XGeCp1RzqLWtq0uHhLeE4LdMzp82']; }
+    function isMember() {
+      return signedIn() && (!membershipRequired()
+        || firestore.get(/databases/(default)/documents/members/$(request.auth.uid)).data.status == 'active');
     }
-    // Fallback: allow authenticated read/write for any paths not under /users/
-    // (handles legacy paths if any exist)
+    function ownsBuilding(buildingId) {
+      return isMember()
+        && firestore.get(/databases/(default)/documents/buildings/$(buildingId)).data.user_id == request.auth.uid;
+    }
+
+    // SVG and HTML are left out on purpose: they can run scripts when opened.
+    function okDocument() {
+      return request.resource.size > 0 && request.resource.size <= 15 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp|gif|heic|heif|avif)|application/pdf');
+    }
+    function okModel() {
+      return request.resource.size > 0 && request.resource.size <= 60 * 1024 * 1024
+        && request.resource.contentType == 'model/gltf-binary';
+    }
+
+    // Everything that belongs to a building: photos, documents, receipts, tenant photos, models.
+    match /buildings/{buildingId}/{allPaths=**} {
+      allow read, delete: if isAdmin() || ownsBuilding(buildingId);
+      allow create, update: if (okDocument() || okModel()) && (isAdmin() || ownsBuilding(buildingId));
+    }
+    match /users/{userId}/{allPaths=**} {
+      allow read, delete: if isAdmin() || (isMember() && request.auth.uid == userId);
+      allow create, update: if (okDocument() || okModel())
+        && (isAdmin() || (isMember() && request.auth.uid == userId));
+    }
+    // Old upload folders carry no building, so ownership can't be checked. Admin clean-up only.
     match /{allPaths=**} {
-      allow read, write: if request.auth != null;
+      allow read, delete: if isAdmin();
     }
   }
 }

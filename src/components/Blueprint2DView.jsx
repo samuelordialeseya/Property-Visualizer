@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useState, useRef, useMemo } from "react";
+import React, { useState, useRef, useMemo, useEffect } from "react";
 import { ZoomIn, ZoomOut, RotateCcw, Wrench, Box, MapPin, User } from "lucide-react";
-import { solveFloorTopology } from "@/lib/buildingGeometry";
+import { solveFloorTopology, normalizeSpace } from "@/lib/buildingGeometry";
 
 const STATUS_CONFIG = {
   occupied: { border: "#d98a53", bg: "rgba(217, 138, 83, 0.18)", label: "Occupied", pillBg: "#d98a53" },
@@ -12,12 +12,20 @@ const STATUS_CONFIG = {
 
 const PIXELS_PER_METER = 48; // Base scale: 1 meter = 48 SVG pixels
 
+// Room taken by the header bars (they wrap on narrow screens) and the dock at the bottom
+const headerSpace = (width) => (width < 640 ? 190 : width < 1280 ? 130 : 80);
+const DOCK_SPACE = 72;
+const MIN_ZOOM = 0.2;
+const MAX_ZOOM = 2.5;
+
+// Shows one floor at a time: `activeFloor` is always a floor number.
+
 export default function Blueprint2DView({
   units = [],
   tickets = [],
   selectedUnitId,
   onSelectUnit,
-  activeFloor = "All",
+  activeFloor = 1,
   searchQuery = "",
   statusFilter = "all",
   hoveredUnitId,
@@ -31,23 +39,28 @@ export default function Blueprint2DView({
     (buildingAddress ? buildingAddress.split(",")[0].trim() : "Front Street (Main Road)");
   const showMainGate = siteContext?.showMainGate !== false;
   const containerRef = useRef(null);
-  const [zoom, setZoom] = useState(1);
+  const [chosenZoom, setChosenZoom] = useState(null); // null = fit the plan to the screen
+  const [viewport, setViewport] = useState(null);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
   const [panStart, setPanStart] = useState({ x: 0, y: 0 });
 
-  // Filter units by floor
-  const floorUnits = useMemo(() => {
-    return units.filter((u) => {
-      if (activeFloor === "All") return true;
-      return (u.floor || 1) === activeFloor;
-    });
-  }, [units, activeFloor]);
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => setViewport({ width: el.clientWidth, height: el.clientHeight }));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const floorUnits = useMemo(
+    () => units.filter((u) => (Number(u.floor) || 1) === activeFloor),
+    [units, activeFloor]
+  );
 
   // Separate structural elements (render underneath) from rentable units
   const { structuralUnits, rentableUnits, topology } = useMemo(() => {
-    const targetFloorNum = activeFloor === "All" ? 1 : Number(activeFloor) || 1;
-    const topo = solveFloorTopology(floorUnits, targetFloorNum, units);
+    const topo = solveFloorTopology(floorUnits, activeFloor, units);
     const structural = [];
     const rentable = [];
     topo.spaces.forEach((u) => {
@@ -64,18 +77,12 @@ export default function Blueprint2DView({
   const bounds = useMemo(() => {
     if (floorUnits.length === 0) return { minX: -5, maxX: 5, minZ: -5, maxZ: 5, width: 10, depth: 10, centerX: 0, centerZ: 0 };
     let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-    floorUnits.forEach((u) => {
-      const x = u.x || 0;
-      const z = u.z || 0;
-      const rot = u.rotation || 0;
-      const isRot = rot === 90 || rot === 270;
-      const w = isRot ? (u.depth || 3.2) : (u.width || 2.6);
-      const d = isRot ? (u.width || 2.6) : (u.depth || 3.2);
+    floorUnits.map(normalizeSpace).forEach((u) => {
       const bPad = u.has_balcony ? (u.balcony_depth || 1.0) : 0;
-      minX = Math.min(minX, x - w / 2 - bPad);
-      maxX = Math.max(maxX, x + w / 2 + bPad);
-      minZ = Math.min(minZ, z - d / 2 - bPad);
-      maxZ = Math.max(maxZ, z + d / 2 + bPad);
+      minX = Math.min(minX, u.x1 - bPad);
+      maxX = Math.max(maxX, u.x2 + bPad);
+      minZ = Math.min(minZ, u.z1 - bPad);
+      maxZ = Math.max(maxZ, u.z2 + bPad);
     });
     // Add padding around building
     minX -= 2;
@@ -90,6 +97,21 @@ export default function Blueprint2DView({
       centerZ: (minZ + maxZ) / 2,
     };
   }, [floorUnits]);
+
+  const planWidth = bounds.width * PIXELS_PER_METER;
+  const planHeight = bounds.depth * PIXELS_PER_METER;
+  const topSpace = headerSpace(viewport?.width ?? 1280);
+  const fitZoom = viewport
+    ? Math.max(
+        MIN_ZOOM,
+        Math.min(
+          1.2,
+          (viewport.width - 24) / planWidth,
+          (viewport.height - topSpace - DOCK_SPACE) / planHeight
+        )
+      )
+    : 1;
+  const zoom = chosenZoom ?? fitZoom;
 
   // Touch / mouse panning handlers
   const handlePointerDown = (e) => {
@@ -111,12 +133,12 @@ export default function Blueprint2DView({
   };
 
   const handleResetView = () => {
-    setZoom(1);
+    setChosenZoom(null);
     setPan({ x: 0, y: 0 });
   };
 
   const handleZoom = (delta) => {
-    setZoom((prev) => Math.min(2.5, Math.max(0.4, prev + delta)));
+    setChosenZoom(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom * (1 + delta))));
   };
 
   const q = searchQuery.trim().toLowerCase();
@@ -134,16 +156,16 @@ export default function Blueprint2DView({
       <div
         className="absolute inset-0 flex items-center justify-center pointer-events-none"
         style={{
-          transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+          transform: `translate3d(${pan.x}px, ${pan.y + (topSpace - DOCK_SPACE) / 2}px, 0) scale(${zoom})`,
           transformOrigin: "center center",
           transition: isPanning ? "none" : "transform 140ms ease-out",
           willChange: "transform",
         }}
       >
         <svg
-          className="overflow-visible pointer-events-auto"
-          width={Math.max(600, bounds.width * PIXELS_PER_METER)}
-          height={Math.max(500, bounds.depth * PIXELS_PER_METER)}
+          className="overflow-visible pointer-events-auto shrink-0"
+          width={planWidth}
+          height={planHeight}
           viewBox={`${bounds.minX * PIXELS_PER_METER} ${bounds.minZ * PIXELS_PER_METER} ${bounds.width * PIXELS_PER_METER} ${bounds.depth * PIXELS_PER_METER}`}
         >
           <defs>
@@ -216,10 +238,9 @@ export default function Blueprint2DView({
 
           {/* 1. Render Structural Elements (Hallways, Walk-Up Corridors, Stairwells) */}
           {structuralUnits.map((el) => {
-            const rot = el.rotation || 0;
-            const isRot = rot === 90 || rot === 270;
-            const w = isRot ? (el.depth || 2.0) : (el.width || 6.0);
-            const d = isRot ? (el.width || 6.0) : (el.depth || 2.0);
+            // solveFloorTopology already applied the rotation to the size
+            const w = el.width;
+            const d = el.depth;
 
             const pxW = w * PIXELS_PER_METER;
             const pxD = d * PIXELS_PER_METER;
@@ -307,10 +328,8 @@ export default function Blueprint2DView({
 
           {/* 2. Render Rentable Units + Attached Balconies */}
           {rentableUnits.map((unit) => {
-            const rot = unit.rotation || 0;
-            const isRot = rot === 90 || rot === 270;
-            const w = isRot ? (unit.depth || 3.2) : (unit.width || 2.6);
-            const d = isRot ? (unit.width || 2.6) : (unit.depth || 3.2);
+            const w = unit.width;
+            const d = unit.depth;
 
             const pxW = w * PIXELS_PER_METER;
             const pxD = d * PIXELS_PER_METER;
@@ -561,7 +580,7 @@ export default function Blueprint2DView({
               <Box size={24} />
             </div>
             <h3 className="text-[16px] font-bold text-white font-['Sora']">
-              {activeFloor !== "All" ? `No Rooms on Floor ${activeFloor}` : "No Rooms Added Yet"}
+              {units.length > 0 ? `No Rooms on Floor ${activeFloor}` : "No Rooms Added Yet"}
             </h3>
             <p className="text-[11px] text-zinc-400 mt-1.5 font-['Manrope']">
               Add rooms and configure your building layout in the layout designer.
@@ -579,8 +598,8 @@ export default function Blueprint2DView({
         </div>
       )}
 
-      {/* ── Floating Zoom / Pan Controls (Below Top Header Bar) ────── */}
-      <div className="absolute top-20 right-4 z-20 flex items-center gap-1 hud-surface rounded-2xl p-1">
+      {/* ── Zoom controls, above the dock: the header bars wrap over the top on phones ── */}
+      <div className="absolute bottom-20 right-3 sm:right-4 z-20 flex items-center gap-1 hud-surface rounded-2xl p-1">
         <button
           type="button"
           onClick={() => handleZoom(0.2)}
@@ -604,7 +623,7 @@ export default function Blueprint2DView({
           type="button"
           onClick={handleResetView}
           aria-label="Reset view position"
-          title="Reset View"
+          title="Fit the plan to the screen"
           className="press-scale h-8 w-8 rounded-xl text-[#8b949e] hover:text-white hover:bg-white/[0.08] flex items-center justify-center relative after:absolute after:-inset-1.5 after:content-[''] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2270b8] cursor-pointer"
         >
           <RotateCcw size={13.5} />

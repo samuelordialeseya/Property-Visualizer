@@ -1,8 +1,9 @@
 {
+  "id": "/",
   "name": "Property Visualizer",
   "short_name": "PropViz",
   "description": "Manage your rental properties — 3D buildings, tenant ledger, maintenance, and payroll.",
-  "start_url": "/",
+  "start_url": "/app",
   "display": "standalone",
   "background_color": "#f4f4f5",
   "theme_color": "#0b3860",
@@ -18,5 +19,6 @@
       "sizes": "512x512",
       "type": "image/png"
     }
-  ]
+  ],
+  "scope": "/"
 }

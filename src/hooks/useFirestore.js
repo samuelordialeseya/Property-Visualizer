@@ -1,8 +1,22 @@
-import { useState, useEffect, useCallback } from "react";
-import { db, storage, auth } from "@/lib/firebase";
-import { compressImage, fileToDataUrl } from "@/lib/imageUtils";
+// The app's data layer. Screens never talk to Firestore directly.
+//
+// Every live hook returns { ...data, loading, error, fromCache, retry }:
+//   loading    nothing has arrived yet. Do not show "empty" or "all paid" while it is true.
+//   error      an Error with a message that can be shown, or null. Being offline with nothing
+//              to show counts as an error, so an unreachable account never looks empty.
+//   fromCache  what is shown may be out of date because the server can't be reached.
+//   retry()    subscribe again after an error.
+// Data from a previous building or client is cleared as soon as the id changes.
+import { useState, useEffect, useCallback, useMemo } from "react";
+import { createUserWithEmailAndPassword, sendPasswordResetEmail } from "firebase/auth";
+import { auth, openSecondaryAuth } from "@/lib/firebase";
+import { isAdminUid } from "@/lib/admin";
+import { isDemoMode } from "@/lib/demo/mode";
 import {
+  db,
+  live,
   collection,
+  collectionGroup,
   doc,
   getDocs,
   getDoc,
@@ -12,58 +26,125 @@ import {
   deleteDoc,
   onSnapshot,
   query,
-  collectionGroup,
-  orderBy,
-  where
-} from "firebase/firestore";
-import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
+  where,
+  writeBatch,
+  runTransaction,
+  increment,
+} from "@/lib/db";
+import { uploadFile, uploadModelFile, resolveFileUrl, deleteStoredFile, listFileDocRefs, deleteStorageFolder } from "@/lib/fileStore";
+import { unitBalance, todayLocalISO } from "@/lib/finance";
 
-export { fileToDataUrl };
+export { uploadFile, uploadModelFile, resolveFileUrl, deleteStoredFile };
 
-export const uploadFile = async (path, file, { compress = true } = {}) => {
-  if (!file) return null;
-  if (typeof file === "string") return file;
-  const fileToUpload = compress ? await compressImage(file) : file;
-  try {
-    const storageRef = ref(storage, path);
-    const uploadPromise = (async () => {
-      await uploadBytes(storageRef, fileToUpload);
-      return await getDownloadURL(storageRef);
-    })();
+// ─── Shared helpers ───────────────────────────────────────────────────────────
 
-    // 4-second timeout safeguard: if storage bucket doesn't exist or network stalls
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("Storage upload timed out")), 4000)
+const text = (value) => (value === null || value === undefined ? "" : String(value));
+// One record with a bad value must never break the whole list, so nothing is assumed to be a string.
+const newestFirst = (field) => (a, b) => text(b[field]).localeCompare(text(a[field]));
+
+const friendlyError = (code, message) => Object.assign(new Error(message), { code });
+
+const readableError = (err) => {
+  if (err?.code === "permission-denied") {
+    return friendlyError("permission-denied", "You don't have access to these records.");
+  }
+  if (err?.code === "unavailable") return unreachable();
+  return friendlyError(err?.code || "unknown", "Something went wrong while loading your records. Please try again.");
+};
+
+const unreachable = () =>
+  friendlyError("unavailable", "Can't reach the server. Check your internet connection and try again.");
+
+const currentUid = () => auth?.currentUser?.uid || null;
+
+// Firestore rejects a whole write when any nested value is undefined.
+const withoutUndefined = (value) => {
+  if (Array.isArray(value)) return value.map((v) => (v === undefined ? null : withoutUndefined(v)));
+  if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
+    return Object.fromEntries(
+      Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, withoutUndefined(v)])
     );
-
-    return await Promise.race([uploadPromise, timeoutPromise]);
-  } catch (err) {
-    console.warn("Storage upload failed or not provisioned; falling back to embedded data URL:", err);
-    return await fileToDataUrl(fileToUpload, 400);
   }
+  return value;
 };
 
-// Uploads a 3D building model (GLB) to Storage. Unlike uploadFile there is no
-// data-URL fallback: models are megabytes and would blow the 1 MB Firestore doc limit,
-// so a failed upload must surface as an error instead of silently degrading.
-export const uploadModelFile = async (path, file) => {
-  const storageRef = ref(storage, path);
-  await uploadBytes(storageRef, file, { contentType: "model/gltf-binary" });
-  return await getDownloadURL(storageRef);
+const NO_ROWS = [];
+const rowsOf = (snapshot) => snapshot.docs.map((d) => ({ ...d.data(), id: d.id }));
+
+/**
+ * Listens to a query or a single document.
+ * `key` must name everything makeTarget and read depend on; an empty key means "not ready yet".
+ */
+function useLive(key, makeTarget, read, empty = NO_ROWS) {
+  const [state, setState] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  const liveKey = key ? `${isDemoMode() ? "demo" : "live"}/${attempt}/${key}` : null;
+
+  useEffect(() => {
+    if (!liveKey) return undefined;
+    let data = null;
+    const onError = (err) => {
+      console.warn(`Could not load ${key}:`, err?.message);
+      setState({ liveKey, data: data ?? empty, error: readableError(err), fromCache: false });
+    };
+    return onSnapshot(
+      makeTarget(),
+      // Needed to tell "this account is empty" apart from "offline, so nothing arrived".
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        const isList = Array.isArray(snapshot.docs);
+        const fromCache = !!snapshot.metadata?.fromCache;
+        // Keep the same array when only the metadata changed, so the 3D view isn't rebuilt.
+        const onlyMetadata = data !== null && isList && snapshot.docChanges?.().length === 0;
+        if (!onlyMetadata) {
+          try {
+            data = read(snapshot);
+          } catch (err) {
+            onError(err);
+            return;
+          }
+        }
+        const nothing = isList ? snapshot.docs.length === 0 : !snapshot.exists();
+        setState({ liveKey, data, error: fromCache && nothing ? unreachable() : null, fromCache });
+      },
+      onError
+    );
+    // makeTarget, read and empty are fully described by the key.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveKey]);
+
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+  const current = liveKey && state?.liveKey === liveKey ? state : null;
+  return {
+    data: current ? current.data : empty,
+    loading: !!liveKey && !current,
+    error: current?.error || null,
+    fromCache: !!current?.fromCache,
+    retry,
+  };
+}
+
+// ─── Units ────────────────────────────────────────────────────────────────────
+
+const toUnit = (d) => ({
+  ...d.data(),
+  id: d.id,
+  ref: d.ref,
+  buildingId: d.ref.parent?.parent?.id || d.data().buildingId,
+});
+
+// Accepts a document reference, a unit from one of the hooks, or { buildingId, id }.
+const unitRefOf = (unit, buildingId, unitId) => {
+  if (unit?.ref) return unit.ref;
+  const bId = buildingId || unit?.buildingId;
+  const uId = unitId || unit?.id;
+  if (typeof unit?.path === "string") return unit;
+  if (!bId || !uId) throw new Error("Unit reference could not be determined for update.");
+  return doc(db, "buildings", bId, "units", uId);
 };
 
-// Standalone document mutation helpers (no snapshot listeners attached)
 export const updateUnitDoc = async (unitRef, data, buildingId, unitId) => {
-  let targetRef = unitRef?.ref || unitRef;
-  if (!targetRef?.id && typeof unitRef === "object") {
-    const bId = buildingId || unitRef?.buildingId;
-    const uId = unitId || unitRef?.id;
-    if (bId && uId) {
-      targetRef = doc(db, "buildings", bId, "units", uId);
-    }
-  }
-  if (!targetRef) throw new Error("Unit reference could not be determined for update.");
-  await updateDoc(targetRef, data);
+  await updateDoc(unitRefOf(unitRef, buildingId, unitId), data);
 };
 
 export const addUnitDoc = async (buildingId, data) => {
@@ -71,263 +152,467 @@ export const addUnitDoc = async (buildingId, data) => {
 };
 
 export const deleteUnitDoc = async (unitRef) => {
-  await deleteDoc(unitRef);
+  await deleteDoc(unitRefOf(unitRef));
+};
+
+/** A permanent id for a room that is not saved yet, so saving twice can't create it twice. */
+export const newUnitId = (buildingId) => doc(collection(db, "buildings", buildingId, "units")).id;
+
+/**
+ * Changes a unit based on what is stored right now, not on what this device last saw.
+ * fn receives the current data and returns the fields to change, or null to change nothing.
+ * It may run more than once, so it must not have side effects.
+ */
+export const updateUnitTx = async (unitRef, fn) => {
+  const target = unitRefOf(unitRef);
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(target);
+    if (!snap.exists()) {
+      throw friendlyError("not-found", "This unit was removed on another device.");
+    }
+    const patch = await fn(snap.data());
+    if (patch && Object.keys(patch).length > 0) tx.update(target, withoutUndefined(patch));
+    return patch || null;
+  });
+};
+
+/** Moves the tenant and every bill to the unit's history, then frees the unit. */
+export const endTenancy = async (unitRef, { moveOutDate, notes } = {}) =>
+  updateUnitTx(unitRef, (unit) => {
+    if (!unit.tenant && !(unit.payment_history || []).length) {
+      throw friendlyError("no-tenant", "This unit has no tenant to move out.");
+    }
+    return {
+      past_tenancies: [
+        ...(unit.past_tenancies || []),
+        {
+          tenant: unit.tenant || null,
+          monthly_rent: unit.monthly_rent || 0,
+          statements: unit.payment_history || [],
+          // Someone who still has bills owes them, even if the unit was already marked vacant by hand.
+          balance_due: unitBalance({ ...unit, status: "occupied" }),
+          ended_at: moveOutDate || todayLocalISO(),
+          notes: text(notes).trim(),
+        },
+      ],
+      tenant: null,
+      payment_history: [],
+      status: "vacant",
+    };
+  });
+
+/**
+ * Saves a whole layout in one step: either everything is stored or nothing is.
+ * Create ids come from newUnitId(), which makes trying again after a failure safe.
+ * Rooms another device deleted in the meantime are skipped and returned as { missing: [ids] }.
+ */
+export const saveLayoutBatch = async ({ buildingId, ownerUid, buildingPatch, creates = [], updates = [], deletes = [] }) => {
+  const buildingRef = doc(db, "buildings", buildingId);
+  const unitRef = (id) => doc(db, "buildings", buildingId, "units", id);
+  let owner = ownerUid;
+  if (!owner && creates.length > 0) {
+    // Without an owner the room would never show up in the client's account.
+    owner = (await getDoc(buildingRef)).data()?.user_id || currentUid();
+  }
+
+  const commit = async (skip) => {
+    const batch = writeBatch(db);
+    if (buildingPatch && Object.keys(buildingPatch).length > 0) {
+      batch.update(buildingRef, withoutUndefined(buildingPatch));
+    }
+    deletes.forEach((id) => batch.delete(unitRef(id)));
+    updates.filter((u) => !skip.has(u.id)).forEach((u) => batch.update(unitRef(u.id), withoutUndefined(u.data)));
+    creates.forEach((u) => batch.set(unitRef(u.id), { ...withoutUndefined(u.data), buildingId, user_id: owner }));
+    await batch.commit();
+  };
+
+  try {
+    await commit(new Set());
+    return { missing: [] };
+  } catch (err) {
+    if (updates.length === 0) throw err;
+    const stored = await getDocs(collection(db, "buildings", buildingId, "units"));
+    const existing = new Set(stored.docs.map((d) => d.id));
+    const missing = updates.map((u) => u.id).filter((id) => !existing.has(id));
+    // The failure had another cause: trying again would only fail again.
+    if (missing.length === 0) throw err;
+    await commit(new Set(missing));
+    return { missing };
+  }
+};
+
+export function useAllUnits(userId) {
+  const { data: units, ...status } = useLive(
+    userId && `units of ${userId}`,
+    () => query(collectionGroup(db, "units"), where("user_id", "==", userId)),
+    (snapshot) => snapshot.docs.map(toUnit)
+  );
+
+  const updateUnit = async (unitRef, data) => {
+    await updateDoc(unitRefOf(unitRef), data);
+  };
+
+  const addUnit = async (buildingId, data) => {
+    return await addUnitDoc(buildingId, { ...data, user_id: userId || data.user_id || null });
+  };
+
+  return { units, ...status, updateUnit, addUnit, deleteUnit: deleteUnitDoc };
+}
+
+export function useBuildingUnits(buildingId) {
+  const { data: units, ...status } = useLive(
+    buildingId && `units in ${buildingId}`,
+    () => query(collection(db, "buildings", buildingId, "units")),
+    (snapshot) => snapshot.docs.map(toUnit)
+  );
+  return { units, ...status };
+}
+
+// ─── Buildings ────────────────────────────────────────────────────────────────
+
+const STARTER_ROOM = { status: "vacant", monthly_rent: 0, z: 0, height: 2.2, tenant: null };
+
+// Rooms as independent boxes, side by side on each floor.
+const starterRooms = ({ floors, units_per_floor, advanced_build_mode }) => {
+  if (advanced_build_mode) {
+    return [{ ...STARTER_ROOM, unit_label: "A1", floor: 1, x: 0, width: 3.0, depth: 3.0 }];
+  }
+  const width = 2.6;
+  const rooms = [];
+  for (let f = 1; f <= floors; f++) {
+    for (let u = 1; u <= units_per_floor; u++) {
+      rooms.push({
+        ...STARTER_ROOM,
+        unit_label: `${String.fromCharCode(64 + f)}${u}`, // A1, A2, etc.
+        floor: f,
+        x: (u - 1 - (units_per_floor - 1) / 2) * (width + 0.4),
+        width,
+        depth: 3.2,
+      });
+    }
+  }
+  return rooms;
 };
 
 export function useBuildings(userId) {
-  const [buildings, setBuildings] = useState([]);
-  const [loading, setLoading] = useState(!!userId);
-
-  useEffect(() => {
-    if (!userId) return;
-    setLoading(true);
-    const q = query(
-      collection(db, "buildings"),
-      where("user_id", "==", userId)
-    );
-
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const data = snapshot.docs
-          .map(doc => ({ id: doc.id, ...doc.data() }));
-        
-        // Sort by created_at desc in JS to avoid needing complex composite index in GCP console
-        data.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
-        setBuildings(data);
-        setLoading(false);
-      },
-      (error) => {
-        console.warn("useBuildings snapshot error:", error.message);
-        setLoading(false);
-      }
-    );
-    return unsubscribe;
-  }, [userId]);
+  const { data: buildings, ...status } = useLive(
+    userId && `buildings of ${userId}`,
+    () => query(collection(db, "buildings"), where("user_id", "==", userId)),
+    // Sorted here to avoid needing a composite index
+    (snapshot) => rowsOf(snapshot).sort(newestFirst("created_at"))
+  );
 
   const addBuilding = async (buildingData) => {
-    const data = {
-      ...buildingData,
-      user_id: userId || buildingData.user_id || null,
-      created_at: new Date().toISOString()
-    };
-    const docRef = await addDoc(collection(db, "buildings"), data);
-    
-    // Auto-generate units as independent room boxes side-by-side
-    const { floors, units_per_floor, advanced_build_mode } = data;
-    const defaultW = 2.6;
-    const defaultD = 3.2;
-    const defaultH = 2.2;
-
-    if (advanced_build_mode) {
-      // Initialize with just a single default starting room
-      await addDoc(collection(db, "buildings", docRef.id, "units"), {
-        unit_label: "A1",
-        floor: 1,
-        status: "vacant",
-        monthly_rent: 0,
-        x: 0,
-        z: 0,
-        width: 3.0,
-        depth: 3.0,
-        height: defaultH,
-        tenant: null,
-        buildingId: docRef.id,
-        user_id: userId || null
+    const owner = userId || buildingData.user_id || null;
+    const buildingRef = doc(collection(db, "buildings"));
+    // One batch, so a dropped connection can't leave a building with half of its rooms.
+    const batch = writeBatch(db);
+    batch.set(buildingRef, withoutUndefined({ ...buildingData, user_id: owner, created_at: new Date().toISOString() }));
+    starterRooms(buildingData).forEach((room) => {
+      batch.set(doc(collection(db, "buildings", buildingRef.id, "units")), {
+        ...room,
+        buildingId: buildingRef.id,
+        user_id: owner,
       });
-    } else {
-      for (let f = 1; f <= floors; f++) {
-        for (let u = 1; u <= units_per_floor; u++) {
-          const unitLabel = `${String.fromCharCode(64 + f)}${u}`; // A1, A2, etc.
-          const xOffset = (u - 1 - (units_per_floor - 1) / 2) * (defaultW + 0.4);
-          await addDoc(collection(db, "buildings", docRef.id, "units"), {
-            unit_label: unitLabel,
-            floor: f,
-            status: "vacant",
-            monthly_rent: 0,
-            x: xOffset,
-            z: 0,
-            width: defaultW,
-            depth: defaultD,
-            height: defaultH,
-            tenant: null,
-            buildingId: docRef.id,
-            user_id: userId || null
-          });
-        }
-      }
-    }
-    return docRef.id;
+    });
+    await batch.commit();
+    return buildingRef.id;
   };
 
   const updateBuilding = async (buildingId, data) => {
     await updateDoc(doc(db, "buildings", buildingId), data);
   };
 
-  const deleteBuilding = async (buildingId) => {
-    const unitsSnap = await getDocs(collection(db, "buildings", buildingId, "units"));
-    await Promise.all(unitsSnap.docs.map(uDoc => deleteDoc(uDoc.ref)));
+  return { buildings, ...status, addBuilding, updateBuilding, deleteBuilding };
+}
+
+// Splits long lists into batches. The last batch goes last on purpose: access to everything
+// inside a building is decided by the building record, so that one must be removed at the end.
+const MAX_BATCH = 400;
+const commitInOrder = async (writes) => {
+  for (let i = 0; i < writes.length; i += MAX_BATCH) {
+    const batch = writeBatch(db);
+    writes.slice(i, i + MAX_BATCH).forEach((write) => write(batch));
+    await batch.commit();
+  }
+};
+
+/**
+ * Deletes a building with its units, documents, tickets and files, and takes it off its staff.
+ * Someone assigned only to this building ends up assigned to none, which the app shows on
+ * every property, so no staff record becomes unreachable. Throws if any step fails; running it
+ * again picks up where it stopped.
+ */
+export const deleteBuilding = async (buildingId) => {
+  const buildingRef = doc(db, "buildings", buildingId);
+  const building = await getDoc(buildingRef);
+  if (!building.exists()) return;
+  const owner = building.data().user_id || null;
+
+  // Tickets and staff must be asked for by owner too, or the security rules refuse the query.
+  const [units, documents, fileRefs, tickets, staff] = await Promise.all([
+    getDocs(collection(db, "buildings", buildingId, "units")),
+    getDocs(collection(db, "buildings", buildingId, "documents")),
+    listFileDocRefs(buildingId),
+    getDocs(query(collection(db, "maintenance"), where("building_id", "==", buildingId), where("user_id", "==", owner))),
+    getDocs(query(collection(db, "staff"), where("user_id", "==", owner))),
+  ]);
+
+  await deleteStorageFolder(`buildings/${buildingId}`);
+  if (owner) await deleteStorageFolder(`users/${owner}/buildings/${buildingId}`);
+
+  const isAssigned = (s) => Array.isArray(s.data().assigned_properties) && s.data().assigned_properties.includes(buildingId);
+  await commitInOrder([
+    ...staff.docs.filter(isAssigned).map((s) => (batch) =>
+      batch.update(s.ref, { assigned_properties: s.data().assigned_properties.filter((id) => id !== buildingId) })),
+    ...[...tickets.docs, ...documents.docs, ...units.docs].map((d) => (batch) => batch.delete(d.ref)),
+    ...fileRefs.map((ref) => (batch) => batch.delete(ref)),
+    (batch) => batch.delete(buildingRef),
+  ]);
+};
+
+// ─── Admin: clients, members and inquiries ────────────────────────────────────
+
+const MEMBER_STATUSES = ["active", "suspended"];
+
+/**
+ * Whether this login may use the app. "none" means the login exists but the owner never
+ * approved it. "error" means we could not find out, so offer retry() instead of locking out.
+ */
+export function useMembership(user) {
+  const uid = typeof user === "string" ? user : user?.uid;
+  const isAdmin = !isDemoMode() && isAdminUid(uid);
+  const skip = isAdmin || isDemoMode();
+  const { data: member, loading, error, retry } = useLive(
+    !skip && uid && `membership of ${uid}`,
+    () => doc(db, "members", uid),
+    (snapshot) => (snapshot.exists() ? snapshot.data() : null),
+    null
+  );
+
+  let status = "none";
+  if (skip) status = "active";
+  else if (loading) status = "loading";
+  else if (error) status = "error";
+  else if (MEMBER_STATUSES.includes(member?.status)) status = member.status;
+  return { status, isAdmin, member, error, retry };
+}
+
+/** Admin only: everyone the owner has given access to. */
+export function useMembers(enabled) {
+  const { data: members, ...status } = useLive(
+    enabled && "members",
+    () => collection(db, "members"),
+    (snapshot) => rowsOf(snapshot).map((m) => ({ ...m, uid: m.id })).sort(newestFirst("created_at"))
+  );
+  return { members, ...status };
+}
+
+/** Admin only: approve, suspend or rename a client, for example setMember(uid, { status: "active" }). */
+export const setMember = async (uid, patch) => {
+  if (!uid) throw new Error("Choose a client first.");
+  if (patch.status !== undefined && !MEMBER_STATUSES.includes(patch.status)) {
+    throw new Error("A client can only be active or suspended.");
+  }
+  const memberRef = doc(db, "members", uid);
+  const now = new Date().toISOString();
+  await runTransaction(db, async (tx) => {
+    const existing = await tx.get(memberRef);
+    tx.set(
+      memberRef,
+      withoutUndefined({ ...(existing.exists() ? {} : { created_at: now }), ...patch, updated_at: now }),
+      { merge: true }
+    );
+  });
+};
+
+const randomPassword = () => {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return `Pv1!${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+};
+
+const ACCOUNT_ERRORS = {
+  "auth/email-already-in-use": "This email already has a login. Approve it from the client list instead.",
+  "auth/invalid-email": "That email address doesn't look right. Please check it.",
+  "auth/network-request-failed": "Can't reach the server. Check your internet connection and try again.",
+  "auth/admin-restricted-operation": "New logins are switched off in the Firebase console. Switch sign-up back on there first.",
+  "auth/too-many-requests": "Too many tries in a short time. Please wait a few minutes.",
+};
+
+/** Sends (or sends again) the email a client uses to choose their own password. */
+export const sendPasswordSetup = async (email) => {
+  await sendPasswordResetEmail(auth, email);
+};
+
+/**
+ * Admin only: creates a client's login and gives it access.
+ * Returns { uid, emailSent }. When emailSent is false the account works, and the email can be
+ * sent again with sendPasswordSetup(email).
+ */
+export const createClientAccount = async ({ email, name }) => {
+  if (isDemoMode()) throw new Error("Client accounts can't be created in the demo.");
+  const cleanEmail = text(email).trim().toLowerCase();
+  const cleanName = text(name).trim();
+  if (!cleanEmail) throw new Error("Please enter the client's email address.");
+  if (!cleanName) throw new Error("Please enter the client's name.");
+
+  const secondary = openSecondaryAuth();
+  try {
+    // Nobody ever sees this password: the client picks their own through the email.
+    const { user } = await createUserWithEmailAndPassword(secondary.auth, cleanEmail, randomPassword());
     try {
-      const docsSnap = await getDocs(collection(db, "buildings", buildingId, "documents"));
-      await Promise.all(docsSnap.docs.map(dDoc => deleteDoc(dDoc.ref)));
-    } catch (e) {
-      console.warn("Could not delete documents for building:", e);
+      const now = new Date().toISOString();
+      const batch = writeBatch(db);
+      batch.set(doc(db, "members", user.uid), {
+        status: "active", email: cleanEmail, name: cleanName, created_at: now, updated_at: now,
+      });
+      batch.set(doc(db, "users", user.uid), {
+        manager_name: cleanName, email: cleanEmail, default_currency: "PHP", created_at: now,
+      });
+      await batch.commit();
+    } catch (err) {
+      // Without its records the login is useless and would block using this email again.
+      await user.delete().catch(() => {});
+      throw err;
     }
-    await deleteDoc(doc(db, "buildings", buildingId));
-  };
-
-  return { buildings, loading, addBuilding, updateBuilding, deleteBuilding };
-}
-
-export function useAllUnits(userId) {
-  const [units, setUnits] = useState([]);
-  const [loading, setLoading] = useState(!!userId);
-
-  useEffect(() => {
-    if (!userId) return;
-    setLoading(true);
-    const q = query(
-      collectionGroup(db, "units"),
-      where("user_id", "==", userId)
-    );
-
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const data = snapshot.docs
-          .map(doc => ({
-            id: doc.id,
-            ref: doc.ref,
-            buildingId: doc.data().buildingId || doc.ref.parent?.parent?.id,
-            ...doc.data()
-          }));
-
-        setUnits(data);
-        setLoading(false);
-      },
-      (error) => {
-        console.warn("useAllUnits snapshot error:", error.message);
-        setLoading(false);
-      }
-    );
-    return unsubscribe;
-  }, [userId]);
-
-  const updateUnit = async (unitRef, data) => {
-    await updateDoc(unitRef, data);
-  };
-
-  const addUnit = async (buildingId, data) => {
-    return await addDoc(collection(db, "buildings", buildingId, "units"), {
-      ...data,
-      user_id: userId || data.user_id || null
+    const emailSent = await sendPasswordResetEmail(secondary.auth, cleanEmail).then(() => true, (err) => {
+      console.warn("Password email was not sent:", err?.code);
+      return false;
     });
-  };
+    return { uid: user.uid, emailSent };
+  } catch (err) {
+    console.warn("Could not create client account:", err?.code || err?.message);
+    throw friendlyError(err?.code || "unknown", ACCOUNT_ERRORS[err?.code] || "The account couldn't be created. Please try again.");
+  } finally {
+    secondary.close().catch(() => {});
+  }
+};
 
-  const deleteUnit = async (unitRef) => {
-    await deleteDoc(unitRef);
-  };
+/**
+ * Admin only: every client that has a member record, a profile or a building.
+ * Clients without any building are included, so the owner can build their first one.
+ * Each entry is { uid, name, email, status, label, buildings: [names] }.
+ */
+export function useAllClients(enabled) {
+  const { data: buildings } = useLive(enabled && "all buildings", () => collection(db, "buildings"), rowsOf);
+  const { data: profiles } = useLive(enabled && "all profiles", () => collection(db, "users"), rowsOf);
+  const { members } = useMembers(enabled);
 
-  return { units, loading, updateUnit, addUnit, deleteUnit };
+  return useMemo(() => {
+    const byUid = new Map();
+    const entry = (uid) => {
+      if (!byUid.has(uid)) byUid.set(uid, { uid, name: "", email: "", status: "none", buildings: [] });
+      return byUid.get(uid);
+    };
+    // The owner's own names win over what clients call themselves, so nobody can pose as someone else.
+    members.forEach((m) => Object.assign(entry(m.uid), { name: text(m.name), email: text(m.email), status: text(m.status) || "none" }));
+    profiles.forEach((p) => {
+      const client = entry(p.id);
+      client.name = client.name || text(p.manager_name || p.display_name || p.name);
+      client.email = client.email || text(p.email);
+    });
+    buildings.forEach((b) => {
+      if (b.user_id) entry(text(b.user_id)).buildings.push(text(b.name) || "Untitled");
+    });
+    return [...byUid.values()]
+      .map((c) => {
+        const title = c.name || c.buildings.slice(0, 2).join(", ") || "Client";
+        return { ...c, label: `${title} (${c.email || c.uid.slice(0, 6)})` };
+      })
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [members, profiles, buildings]);
 }
 
-export function useBuildingUnits(buildingId) {
-  const [units, setUnits] = useState([]);
-  const [loading, setLoading] = useState(!!buildingId);
+// These limits match firestore.rules, which reject anything longer.
+export const INQUIRY_LIMITS = { name: 100, contact: 120, buildings: 60, message: 2000 };
 
-  useEffect(() => {
-    if (!buildingId) return;
-    setLoading(true);
-    const q = query(collection(db, "buildings", buildingId, "units"));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const data = snapshot.docs.map(doc => ({
-          id: doc.id,
-          ref: doc.ref,
-          ...doc.data()
-        }));
-        setUnits(data);
-        setLoading(false);
-      },
-      (error) => {
-        console.warn("useBuildingUnits snapshot error:", error.message);
-        setLoading(false);
-      }
-    );
-    return unsubscribe;
-  }, [buildingId]);
+/** Public: the "contact us" form. Works without a login, and from inside the demo. */
+export const submitInquiry = async ({ name, contact, buildings, message }) => {
+  const clean = (value, field) => text(value).trim().slice(0, INQUIRY_LIMITS[field]);
+  const inquiry = {
+    name: clean(name, "name"),
+    contact: clean(contact, "contact"),
+    buildings: clean(buildings, "buildings"),
+    message: clean(message, "message"),
+    status: "new",
+    created_at: live.serverTimestamp(),
+  };
+  if (!inquiry.name || !inquiry.contact) {
+    throw new Error("Please add your name and a phone number or email so we can reply.");
+  }
+  if (typeof navigator !== "undefined" && navigator.onLine === false) throw unreachable();
+  let timer;
+  try {
+    await Promise.race([
+      live.addDoc(live.collection(db, "inquiries"), inquiry),
+      // Writes wait forever while offline, and the form would keep saying "Sending".
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(unreachable()), 25000);
+      }),
+    ]);
+  } catch (err) {
+    console.warn("Inquiry was not sent:", err?.code);
+    throw err?.code === "unavailable"
+      ? unreachable()
+      : friendlyError(err?.code || "unknown", "Your message couldn't be sent. Please try again.");
+  } finally {
+    clearTimeout(timer);
+  }
+};
 
-  return { units, loading };
+/** Admin only: messages from the public form, newest first. */
+export function useInquiries(enabled) {
+  const { data: inquiries, ...status } = useLive(
+    enabled && "inquiries",
+    () => collection(db, "inquiries"),
+    (snapshot) => rowsOf(snapshot)
+      // Stored as a server time so senders can't fake it. The rest of the app uses ISO text.
+      .map((i) => ({ ...i, created_at: i.created_at?.toDate?.().toISOString() || text(i.created_at) }))
+      .sort(newestFirst("created_at"))
+  );
+  return { inquiries, ...status };
 }
+
+export const updateInquiry = async (id, patch) => {
+  await updateDoc(doc(db, "inquiries", id), { ...patch, updated_at: new Date().toISOString() });
+};
+
+export const deleteInquiry = async (id) => {
+  await deleteDoc(doc(db, "inquiries", id));
+};
 
 // ─── Staff Hooks ──────────────────────────────────────────────────────────────
 
 export function useStaff(userId, buildingId) {
-  const [staff, setStaff] = useState([]);
-  const [loading, setLoading] = useState(!!userId);
-
-  useEffect(() => {
-    if (!userId) return;
-    setLoading(true);
-    const q = query(collection(db, "staff"), where("user_id", "==", userId));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        let data = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
-        if (buildingId) {
-          data = data.filter(s =>
-            !s.assigned_properties || s.assigned_properties.length === 0 ||
-            s.assigned_properties.includes(buildingId)
-          );
-        }
-        data.sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-        setStaff(data);
-        setLoading(false);
-      },
-      (error) => {
-        console.warn("useStaff snapshot error:", error.message);
-        setLoading(false);
-      }
-    );
-    return unsubscribe;
-  }, [userId, buildingId]);
-
-  return { staff, loading };
+  const { data: allStaff, ...status } = useLive(
+    userId && `staff of ${userId}`,
+    () => query(collection(db, "staff"), where("user_id", "==", userId)),
+    (snapshot) => rowsOf(snapshot).sort((a, b) => text(a.name).localeCompare(text(b.name)))
+  );
+  const staff = useMemo(
+    () => (buildingId
+      ? allStaff.filter((s) => !s.assigned_properties?.length || s.assigned_properties.includes(buildingId))
+      : allStaff),
+    [allStaff, buildingId]
+  );
+  return { staff, ...status };
 }
 
-export function useStaffErrands(staffId) {
-  const [errands, setErrands] = useState([]);
-  const [loading, setLoading] = useState(!!staffId);
-
-  useEffect(() => {
-    if (!staffId) return;
-    setLoading(true);
-    const q = query(collection(db, "errands"), where("staff_id", "==", staffId));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const data = snapshot.docs
-          .map(d => ({ id: d.id, ...d.data() }))
-          .sort((a, b) => (b.date || "").localeCompare(a.date || ""));
-        setErrands(data);
-        setLoading(false);
-      },
-      (error) => {
-        console.warn("useStaffErrands snapshot error:", error.message);
-        setLoading(false);
-      }
-    );
-    return unsubscribe;
-  }, [staffId]);
-
-  return { errands, loading };
+export function useStaffErrands(staffId, userId) {
+  // Both filters are required: the rules refuse a query that doesn't name its owner.
+  const owner = userId || currentUid();
+  const { data: errands, ...status } = useLive(
+    staffId && owner && `errands of ${staffId} for ${owner}`,
+    () => query(collection(db, "errands"), where("user_id", "==", owner), where("staff_id", "==", staffId)),
+    (snapshot) => rowsOf(snapshot).sort(newestFirst("date"))
+  );
+  return { errands, ...status };
 }
 
 export const addStaffDoc = async (data) => {
   return await addDoc(collection(db, "staff"), {
     ...data,
-    user_id: data.user_id || auth?.currentUser?.uid || null,
+    user_id: data.user_id || currentUid(),
     petty_cash_balance: 0,
     created_at: new Date().toISOString(),
   });
@@ -344,7 +629,7 @@ export const deleteStaffDoc = async (staffId) => {
 export const addErrandDoc = async (data) => {
   return await addDoc(collection(db, "errands"), {
     ...data,
-    user_id: data.user_id || auth?.currentUser?.uid || null,
+    user_id: data.user_id || currentUid(),
     created_at: new Date().toISOString(),
   });
 };
@@ -354,73 +639,65 @@ export const updateErrandDoc = async (errandId, data) => {
 };
 
 export const deleteErrandDoc = async (errandId) => {
-  await deleteDoc(doc(db, "errands", errandId));
+  await deleteWithFiles(doc(db, "errands", errandId), ["receipt_url"]);
 };
 
 export const giveCashAdvance = async (staffId, amount, title, userId) => {
-  const date = new Date().toISOString().split("T")[0];
-  await addDoc(collection(db, "errands"), {
+  // One batch with a server-side add, so two advances at once are both counted.
+  const batch = writeBatch(db);
+  batch.set(doc(collection(db, "errands")), {
     staff_id: staffId,
-    user_id: userId,
+    user_id: userId || currentUid(),
     type: "cash_advance",
     title: title || "Cash Advance",
-    date,
-    amount: Number(amount),
+    date: todayLocalISO(),
+    amount: Number(amount) || 0,
     is_paid: false,
     receipt_url: null,
     created_at: new Date().toISOString(),
   });
-  const staffRef = doc(db, "staff", staffId);
-  const staffSnap = await getDoc(staffRef);
-  if (staffSnap.exists()) {
-    const current = staffSnap.data().petty_cash_balance || 0;
-    await updateDoc(staffRef, { petty_cash_balance: current + Number(amount) });
-  }
+  batch.update(doc(db, "staff", staffId), { petty_cash_balance: increment(Number(amount) || 0) });
+  await batch.commit();
 };
 
 export const settleStaffLedger = async (staffId, errandIds) => {
-  const updates = errandIds.map(id => updateDoc(doc(db, "errands", id), { is_paid: true }));
-  await Promise.all(updates);
-  await updateDoc(doc(db, "staff", staffId), { petty_cash_balance: 0 });
+  const batch = writeBatch(db);
+  errandIds.forEach((id) => batch.update(doc(db, "errands", id), { is_paid: true }));
+  batch.update(doc(db, "staff", staffId), { petty_cash_balance: 0 });
+  await batch.commit();
+};
+
+// ─── Records with attached files ──────────────────────────────────────────────
+
+const fileRefsIn = (data, fields) =>
+  new Set(fields.flatMap((f) => data?.[f] || []).filter((v) => typeof v === "string" && v));
+
+// The files go first: if that fails the record is still there, so the user can try again
+// instead of leaving a file behind that nothing points to.
+const deleteWithFiles = async (recordRef, fields) => {
+  const snap = await getDoc(recordRef);
+  if (snap.exists()) await Promise.all([...fileRefsIn(snap.data(), fields)].map(deleteStoredFile));
+  await deleteDoc(recordRef);
 };
 
 // ─── Maintenance Hooks ────────────────────────────────────────────────────────
 
+const TICKET_FILES = ["receipt_urls", "payment_receipt_url"];
+
 export function useMaintenanceTickets(buildingId, userId) {
-  const [tickets, setTickets] = useState([]);
-  const [loading, setLoading] = useState(!!buildingId);
-
-  useEffect(() => {
-    if (!buildingId) return;
-    setLoading(true);
-    const uid = userId || auth?.currentUser?.uid;
-    const constraints = [where("building_id", "==", buildingId)];
-    if (uid) constraints.push(where("user_id", "==", uid));
-    const q = query(collection(db, "maintenance"), ...constraints);
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const data = snapshot.docs
-          .map(d => ({ id: d.id, ...d.data() }))
-          .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
-        setTickets(data);
-        setLoading(false);
-      },
-      (error) => {
-        console.warn("useMaintenanceTickets snapshot error:", error.message);
-        setLoading(false);
-      }
-    );
-    return unsubscribe;
-  }, [buildingId, userId]);
-
-  return { tickets, loading };
+  const owner = userId || currentUid();
+  const { data: tickets, ...status } = useLive(
+    buildingId && owner && `tickets in ${buildingId} for ${owner}`,
+    () => query(collection(db, "maintenance"), where("building_id", "==", buildingId), where("user_id", "==", owner)),
+    (snapshot) => rowsOf(snapshot).sort(newestFirst("created_at"))
+  );
+  return { tickets, ...status };
 }
 
 export const addMaintenanceTicketDoc = async (data) => {
   return await addDoc(collection(db, "maintenance"), {
     ...data,
-    user_id: data.user_id || auth?.currentUser?.uid || null,
+    user_id: data.user_id || currentUid(),
     status: data.status || "reported",
     is_paid: false,
     receipt_urls: data.receipt_urls || [],
@@ -433,39 +710,21 @@ export const updateMaintenanceTicketDoc = async (ticketId, data) => {
 };
 
 export const deleteMaintenanceTicketDoc = async (ticketId) => {
-  await deleteDoc(doc(db, "maintenance", ticketId));
+  await deleteWithFiles(doc(db, "maintenance", ticketId), TICKET_FILES);
 };
 
 // ─── User Profile Hooks ───────────────────────────────────────────────────────
 
 export function useUserProfile(userId) {
-  const [profile, setProfile] = useState(null);
-  const [loading, setLoading] = useState(!!userId);
-
-  useEffect(() => {
-    if (!userId) return;
-    setLoading(true);
-    const docRef = doc(db, "users", userId);
-    const unsubscribe = onSnapshot(
-      docRef,
-      (snapshot) => {
-        if (snapshot.exists()) {
-          setProfile({ id: snapshot.id, ...snapshot.data() });
-        } else {
-          setProfile({ id: userId, default_currency: "PHP" }); // default fallback
-        }
-        setLoading(false);
-      },
-      (error) => {
-        console.warn("useUserProfile snapshot error:", error.message);
-        setProfile({ id: userId, default_currency: "PHP" });
-        setLoading(false);
-      }
-    );
-    return unsubscribe;
-  }, [userId]);
-
-  return { profile, loading };
+  const fallback = useMemo(() => (userId ? { id: userId, default_currency: "PHP" } : null), [userId]);
+  const { data: profile, ...status } = useLive(
+    userId && `profile of ${userId}`,
+    () => doc(db, "users", userId),
+    (snapshot) => (snapshot.exists() ? { ...snapshot.data(), id: snapshot.id } : fallback),
+    null
+  );
+  // A failed load still needs a usable profile; `error` says whether it is the real one.
+  return { profile: profile || (status.error ? fallback : null), ...status };
 }
 
 export const updateUserProfile = async (userId, data) => {
@@ -473,88 +732,39 @@ export const updateUserProfile = async (userId, data) => {
   await setDoc(docRef, data, { merge: true });
 };
 
+/**
+ * Permanently removes everything a user owns. Throws if any part fails, and removes the
+ * profile last, so it can simply be run again. Never delete the login when this throws:
+ * without the login nobody but the admin could reach what is left.
+ */
 export const deleteUserData = async (userId, includeBuildings = true) => {
   if (!userId) return;
 
-  // 1. Delete user profile document
-  try {
-    await deleteDoc(doc(db, "users", userId));
-  } catch (e) {
-    console.warn("Could not delete user profile doc:", e);
-  }
-
-  // 2. Optionally clean up user buildings, units, staff, errands, maintenance, documents
   if (includeBuildings) {
-    try {
-      const bSnap = await getDocs(query(collection(db, "buildings"), where("user_id", "==", userId)));
-      for (const bDoc of bSnap.docs) {
-        const unitsSnap = await getDocs(collection(db, "buildings", bDoc.id, "units"));
-        await Promise.all(unitsSnap.docs.map((u) => deleteDoc(u.ref)));
-        const docsSnap = await getDocs(collection(db, "buildings", bDoc.id, "documents"));
-        await Promise.all(docsSnap.docs.map((d) => deleteDoc(d.ref)));
-        await deleteDoc(bDoc.ref);
-      }
-    } catch (e) {
-      console.warn("Could not delete buildings for user:", e);
-    }
+    const ownedBy = (name) => getDocs(query(collection(db, name), where("user_id", "==", userId)));
+    const buildings = await ownedBy("buildings");
+    for (const building of buildings.docs) await deleteBuilding(building.id);
 
-    try {
-      const staffSnap = await getDocs(query(collection(db, "staff"), where("user_id", "==", userId)));
-      await Promise.all(staffSnap.docs.map((s) => deleteDoc(s.ref)));
-    } catch (e) {
-      console.warn("Could not delete staff for user:", e);
-    }
-
-    try {
-      const errandsSnap = await getDocs(query(collection(db, "errands"), where("user_id", "==", userId)));
-      await Promise.all(errandsSnap.docs.map((ed) => deleteDoc(ed.ref)));
-    } catch (e) {
-      console.warn("Could not delete errands for user:", e);
-    }
-
-    try {
-      const maintSnap = await getDocs(query(collection(db, "maintenance"), where("user_id", "==", userId)));
-      await Promise.all(maintSnap.docs.map((m) => deleteDoc(m.ref)));
-    } catch (e) {
-      console.warn("Could not delete maintenance for user:", e);
-    }
+    // Tickets are looked up again because some may belong to buildings that are long gone.
+    const leftovers = await Promise.all(["staff", "errands", "maintenance"].map(ownedBy));
+    await commitInOrder(leftovers.flatMap((s) => s.docs).map((d) => (batch) => batch.delete(d.ref)));
+    await deleteStorageFolder(`users/${userId}`);
   }
+
+  await deleteDoc(doc(db, "users", userId));
 };
 
 // --- Property Documents Suite ---
+const DOCUMENT_FILES = ["file_url", "thumbnail_url"];
+
 export function usePropertyDocuments(buildingId) {
-  const [documents, setDocuments] = useState([]);
-  const [loading, setLoading] = useState(!!buildingId);
-
-  useEffect(() => {
-    if (!buildingId) return;
-    setLoading(true);
-
-    // Query collection directly and sort in JS to avoid index dependencies or omitting docs without created_at
-    const q = query(collection(db, "buildings", buildingId, "documents"));
-
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const docs = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...d.data(),
-        }));
-        docs.sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
-        setDocuments(docs);
-        setLoading(false);
-      },
-      (error) => {
-        console.warn("Property documents listener error:", error.message);
-        setDocuments([]);
-        setLoading(false);
-      }
-    );
-
-    return () => unsubscribe();
-  }, [buildingId]);
-
-  return { documents, loading };
+  const { data: documents, ...status } = useLive(
+    buildingId && `documents in ${buildingId}`,
+    // Sorted here so documents without created_at are not left out
+    () => query(collection(db, "buildings", buildingId, "documents")),
+    (snapshot) => rowsOf(snapshot).sort(newestFirst("created_at"))
+  );
+  return { documents, ...status };
 }
 
 export const addPropertyDocument = async (buildingId, data) => {
@@ -565,12 +775,16 @@ export const addPropertyDocument = async (buildingId, data) => {
 };
 
 export const updatePropertyDocument = async (buildingId, docId, data) => {
-  return await updateDoc(doc(db, "buildings", buildingId, "documents", docId), data);
+  const recordRef = doc(db, "buildings", buildingId, "documents", docId);
+  const before = (await getDoc(recordRef)).data();
+  await updateDoc(recordRef, data);
+  // The record is already saved, so a replaced file that can't be removed must not look like a failed save.
+  const kept = fileRefsIn({ ...before, ...data }, DOCUMENT_FILES);
+  const replaced = [...fileRefsIn(before, DOCUMENT_FILES)].filter((f) => !kept.has(f));
+  await Promise.all(replaced.map((f) =>
+    deleteStoredFile(f).catch((err) => console.warn("Old file was not removed:", err?.code))));
 };
 
 export const deletePropertyDocument = async (buildingId, docId) => {
-  return await deleteDoc(doc(db, "buildings", buildingId, "documents", docId));
+  await deleteWithFiles(doc(db, "buildings", buildingId, "documents", docId), DOCUMENT_FILES);
 };
-
-
-

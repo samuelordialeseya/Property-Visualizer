@@ -1,11 +1,10 @@
 "use client";
 import { createContext, useContext, useEffect, useState } from "react";
 import { auth } from "@/lib/firebase";
-import { 
-  onAuthStateChanged, 
-  signInWithEmailAndPassword, 
-  signOut, 
-  createUserWithEmailAndPassword,
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signOut,
   deleteUser,
   reauthenticateWithCredential,
   EmailAuthProvider
@@ -13,39 +12,39 @@ import {
 
 const AuthContext = createContext({});
 
+const SLOW_AFTER_MS = 4000;
+
+// Firebase keeps the sign-in in localStorage, so this tells "signed out" from "still checking"
+const hasSavedLogin = () => {
+  try {
+    return Object.keys(localStorage).some((key) => key.startsWith("firebase:authUser:"));
+  } catch {
+    return false;
+  }
+};
+
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [slow, setSlow] = useState(false);
 
   useEffect(() => {
-    let resolved = false;
-
-    // Mobile fallback: If Firebase auth takes longer than 1500ms (e.g. mobile Safari IndexedDB delay/lock),
-    // stop blocking the page and transition so the user sees the Login screen or Dashboard
+    // Mobile Safari can take very long to answer. Someone who is signed in must not get the
+    // login form meanwhile, so only a device without a saved login moves on to it.
     const timer = setTimeout(() => {
-      if (!resolved) {
-        console.warn("Auth state resolution timed out on mobile, continuing");
-        setUser(auth?.currentUser || null);
-        setLoading(false);
-      }
-    }, 1500);
+      if (hasSavedLogin()) setSlow(true);
+      else setLoading(false);
+    }, SLOW_AFTER_MS);
 
-    const unsubscribe = onAuthStateChanged(
-      auth,
-      (u) => {
-        resolved = true;
-        clearTimeout(timer);
-        setUser(u);
-        setLoading(false);
-      },
-      (error) => {
-        console.error("onAuthStateChanged error:", error);
-        resolved = true;
-        clearTimeout(timer);
-        setUser(null);
-        setLoading(false);
-      }
-    );
+    const settle = (nextUser) => {
+      clearTimeout(timer);
+      setUser(nextUser);
+      setLoading(false);
+    };
+    const unsubscribe = onAuthStateChanged(auth, settle, (error) => {
+      console.error("onAuthStateChanged error:", error);
+      settle(null);
+    });
 
     return () => {
       clearTimeout(timer);
@@ -53,25 +52,25 @@ export const AuthProvider = ({ children }) => {
     };
   }, []);
 
+  // There is no sign-up: the owner creates every account (see createClientAccount).
   const login = (email, password) => signInWithEmailAndPassword(auth, email, password);
-  const signup = (email, password) => createUserWithEmailAndPassword(auth, email, password);
   const logout = () => signOut(auth);
 
-  const deleteAccount = async (password) => {
+  /** Checks the password of whoever is signed in. Throws when it is wrong. */
+  const reauthenticate = async (password) => {
     const currentUser = auth.currentUser;
-    if (!currentUser) throw new Error("No active user session.");
-    
-    // If password provided, reauthenticate to satisfy requires-recent-login
-    if (password && currentUser.email) {
-      const credential = EmailAuthProvider.credential(currentUser.email, password);
-      await reauthenticateWithCredential(currentUser, credential);
-    }
-    
-    await deleteUser(currentUser);
+    if (!currentUser?.email) throw new Error("No active user session.");
+    await reauthenticateWithCredential(currentUser, EmailAuthProvider.credential(currentUser.email, password));
+  };
+
+  /** Removes the login itself. Call reauthenticate() first and delete the records before this. */
+  const deleteLogin = async () => {
+    if (!auth.currentUser) throw new Error("No active user session.");
+    await deleteUser(auth.currentUser);
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, signup, logout, deleteAccount }}>
+    <AuthContext.Provider value={{ user, loading, slow, login, logout, reauthenticate, deleteLogin }}>
       {children}
     </AuthContext.Provider>
   );

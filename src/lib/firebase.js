@@ -1,14 +1,15 @@
-import { initializeApp, getApps, getApp } from "firebase/app";
-import { getFirestore, initializeFirestore, memoryLocalCache } from "firebase/firestore";
+import { initializeApp, getApps, getApp, deleteApp } from "firebase/app";
+import { getFirestore, initializeFirestore, memoryLocalCache, connectFirestoreEmulator } from "firebase/firestore";
 import { 
   getAuth, 
+  connectAuthEmulator,
   initializeAuth, 
   browserLocalPersistence,
   indexedDBLocalPersistence, 
   browserSessionPersistence, 
   inMemoryPersistence 
 } from "firebase/auth";
-import { getStorage } from "firebase/storage";
+import { getStorage, connectStorageEmulator } from "firebase/storage";
 
 const firebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
@@ -50,5 +51,32 @@ try {
 }
 
 const storage = getStorage(app);
+// The SDK keeps retrying a stuck upload for 10 minutes by default. Two is enough to ride
+// out weak mobile data and still tell the user that it failed.
+storage.maxUploadRetryTime = 120000;
+storage.maxOperationRetryTime = 30000;
+
+export const usingEmulators = process.env.NEXT_PUBLIC_USE_EMULATORS === "1";
+// "auth,firestore,storage". The automated tests use their own ports.
+const [AUTH_PORT, FIRESTORE_PORT, STORAGE_PORT] =
+  (process.env.NEXT_PUBLIC_EMULATOR_PORTS || "9099,8080,9199").split(",").map(Number);
+export const storageHost = usingEmulators ? `http://127.0.0.1:${STORAGE_PORT}` : "https://firebasestorage.googleapis.com";
+
+// Local development and QA only: point every service at the Firebase emulators.
+if (usingEmulators && !globalThis.__pvEmulators) {
+  globalThis.__pvEmulators = true;
+  connectAuthEmulator(auth, `http://127.0.0.1:${AUTH_PORT}`, { disableWarnings: true });
+  connectFirestoreEmulator(db, "127.0.0.1", FIRESTORE_PORT);
+  connectStorageEmulator(storage, "127.0.0.1", STORAGE_PORT);
+}
+
+// Creating a login signs that login in. Doing it on a second, throwaway app keeps the
+// admin signed in on the main one.
+export const openSecondaryAuth = () => {
+  const secondary = initializeApp(firebaseConfig, `client-setup-${Date.now()}`);
+  const secondaryAuth = initializeAuth(secondary, { persistence: inMemoryPersistence });
+  if (usingEmulators) connectAuthEmulator(secondaryAuth, `http://127.0.0.1:${AUTH_PORT}`, { disableWarnings: true });
+  return { auth: secondaryAuth, close: () => deleteApp(secondary) };
+};
 
 export { app, db, auth, storage };

@@ -14,6 +14,9 @@ const CIRCULATION_TYPES = new Set([
 
 const OPEN_AIR_TYPES = new Set(["balcony_walkway", "porch"]);
 
+// Templates say "brick", the studio's own menu saves "dark_brick"
+const isBrick = (space) => space.material_type === "brick" || space.material_type === "dark_brick";
+
 /**
  * Safely merges an array of THREE.BufferGeometry instances by converting all
  * to non-indexed geometries with consistent (position, normal, uv) attributes.
@@ -727,7 +730,7 @@ export function solveFloorTopology(
     }
 
     const isAccent =
-      space.material_type === "brick" ||
+      isBrick(space) ||
       space.element_type === "stairwell" ||
       space.wall_color === "#3b4048" ||
       space.wall_color === "#2c3238" ||
@@ -1238,6 +1241,17 @@ export function compileFloorGeometries(
       topRail.translate(isH ? midPt : r.coord, railH, isH ? r.coord : midPt);
       darkMetalGeos.push(topRail);
 
+      if (r.style === "glass") {
+        const panel = new THREE.BoxGeometry(
+          isH ? len : 0.025,
+          railH - 0.18,
+          isH ? 0.025 : len
+        );
+        panel.translate(isH ? midPt : r.coord, 0.18 + (railH - 0.18) / 2, isH ? r.coord : midPt);
+        glassGeos.push(panel);
+        continue;
+      }
+
       const midRail = new THREE.BoxGeometry(
         isH ? len : 0.035,
         0.03,
@@ -1351,28 +1365,45 @@ export function compileFloorGeometries(
     const frontX = isNS ? bx : bx + sign * (bw / 2 - 0.03);
     const frontZ = isNS ? bz + sign * (bd / 2 - 0.03) : bz;
 
-    // Front Tempered Glass Balustrade Panel
-    const frontGlass = new THREE.BoxGeometry(
-      isNS ? bw - 0.06 : 0.025,
-      rH - 0.08,
-      isNS ? 0.025 : bd - 0.06
-    );
-    frontGlass.translate(frontX, rH / 2 + 0.03, frontZ);
-    glassGeos.push(frontGlass);
+    const isGlass = architecture.railing_style === "glass";
 
-    // Left & Right Side Return Glass Panels
-    for (const sDir of [-1, 1]) {
-      const sideGlass = new THREE.BoxGeometry(
-        isNS ? 0.025 : bw - 0.06,
+    // Front Balustrade: one glass panel, or steel bars
+    if (isGlass) {
+      const frontGlass = new THREE.BoxGeometry(
+        isNS ? bw - 0.06 : 0.025,
         rH - 0.08,
-        isNS ? bd - 0.06 : 0.025
+        isNS ? 0.025 : bd - 0.06
       );
-      sideGlass.translate(
-        isNS ? bx + sDir * (bw / 2 - 0.03) : bx,
-        rH / 2 + 0.03,
-        isNS ? bz : bz + sDir * (bd / 2 - 0.03)
-      );
-      glassGeos.push(sideGlass);
+      frontGlass.translate(frontX, rH / 2 + 0.03, frontZ);
+      glassGeos.push(frontGlass);
+    } else {
+      addSteelBars(darkMetalGeos, isNS, isNS ? bx : bz, isNS ? bw : bd, isNS ? frontZ : frontX, rH);
+    }
+
+    // Left & Right Side Returns
+    for (const sDir of [-1, 1]) {
+      if (isGlass) {
+        const sideGlass = new THREE.BoxGeometry(
+          isNS ? 0.025 : bw - 0.06,
+          rH - 0.08,
+          isNS ? bd - 0.06 : 0.025
+        );
+        sideGlass.translate(
+          isNS ? bx + sDir * (bw / 2 - 0.03) : bx,
+          rH / 2 + 0.03,
+          isNS ? bz : bz + sDir * (bd / 2 - 0.03)
+        );
+        glassGeos.push(sideGlass);
+      } else {
+        addSteelBars(
+          darkMetalGeos,
+          !isNS,
+          isNS ? bz : bx,
+          isNS ? bd : bw,
+          isNS ? bx + sDir * (bw / 2 - 0.03) : bz + sDir * (bd / 2 - 0.03),
+          rH
+        );
+      }
 
       // Side Top Handrail Return
       const sideRail = new THREE.BoxGeometry(
@@ -1426,6 +1457,151 @@ export function compileFloorGeometries(
   };
 }
 
+// Upright balcony bars from the slab to the handrail, centred on `mid` along X or Z.
+function addSteelBars(geos, alongX, mid, length, across, railHeight) {
+  const count = Math.max(2, Math.round(length / 0.3));
+  for (let i = 0; i <= count; i++) {
+    const at = mid - length / 2 + 0.03 + ((length - 0.06) * i) / count;
+    const bar = new THREE.BoxGeometry(0.025, railHeight, 0.025);
+    bar.translate(alongX ? at : across, railHeight / 2, alongX ? across : at);
+    geos.push(bar);
+  }
+}
+
+// ─── Keeping template roofs on top of the rooms ─────────────────────────────
+
+const boxOf = (spaces) => [
+  Math.min(...spaces.map((s) => s.x1)),
+  Math.min(...spaces.map((s) => s.z1)),
+  Math.max(...spaces.map((s) => s.x2)),
+  Math.max(...spaces.map((s) => s.z2)),
+];
+const centreInside = (s, [x1, z1, x2, z2], pad = 0.3) =>
+  s.x > x1 - pad && s.x < x2 + pad && s.z > z1 - pad && s.z < z2 + pad;
+const shiftBox = (box, from, to) => box.map((v, i) => Math.round((v + to[i] - from[i]) * 1000) / 1000);
+const topFloorOf = (spaces) => Math.max(1, ...spaces.map((s) => s.floor));
+const zoneBox = (zone) => {
+  const [a, b, c, d] = zone.bounds.map(Number);
+  return [Math.min(a, c), Math.min(b, d), Math.max(a, c), Math.max(b, d)];
+};
+const hasBox = (zone) => Array.isArray(zone?.bounds) && zone.bounds.length === 4;
+
+/**
+ * Templates store each roof as a fixed rectangle on a fixed floor. This moves and stretches
+ * those rectangles with the rooms that were under them (`baseRooms`), and lifts them when
+ * floors are added. Returns null when no stored roof is left, which means the automatic roof.
+ */
+export function fitRoofsToRooms(roofs, baseRooms, rooms) {
+  if (!Array.isArray(roofs) || roofs.length === 0) return null;
+  if (baseRooms === rooms || baseRooms.length === 0 || rooms.length === 0) return roofs;
+  const before = baseRooms.map(normalizeSpace);
+  const now = rooms.map(normalizeSpace);
+  const topBefore = topFloorOf(before);
+  const topNow = topFloorOf(now);
+
+  const fitted = roofs.flatMap((zone) => {
+    if (!hasBox(zone)) return [zone];
+    const floor = Number(zone.floor) || topBefore;
+    let box = zoneBox(zone);
+    const covered = before.filter((s) => s.floor === floor && centreInside(s, box));
+    const ids = new Set(covered.map((s) => s.id));
+    const remaining = now.filter((s) => ids.has(s.id) && s.floor === floor);
+    if (remaining.length > 0) {
+      // Compared with where the same rooms were, so deleting one also pulls the roof in.
+      box = shiftBox(box, boxOf(covered), boxOf(remaining));
+    } else if (covered.length > 0 && floor < topBefore) {
+      return []; // the porch or annex this roof belonged to is gone
+    }
+    if (floor < topBefore) return [{ ...zone, bounds: box }];
+
+    // A main roof belongs on the highest floor that still has rooms in its area.
+    const inArea = now.filter((s) => centreInside(s, box));
+    if (inArea.length === 0) return covered.length > 0 ? [] : [zone];
+    const newFloor = topFloorOf(inArea);
+    if (newFloor !== floor) {
+      const under = inArea.filter((s) => s.floor === newFloor);
+      box = shiftBox(box, boxOf(remaining.length > 0 ? remaining : covered.length > 0 ? covered : under), boxOf(under));
+    }
+    return [{ ...zone, floor: newFloor, bounds: box }];
+  });
+
+  // Rooms added on the top floor beside every roof: stretch the nearest one over them.
+  const isTop = (zone) => hasBox(zone) && (Number(zone.floor) || topNow) === topNow;
+  now
+    .filter((s) => s.floor === topNow && !fitted.some((z) => isTop(z) && centreInside(s, zoneBox(z), 0)))
+    .forEach((s) => {
+      let nearest = -1;
+      let distance = Infinity;
+      fitted.forEach((zone, i) => {
+        if (!isTop(zone)) return;
+        const [x1, z1, x2, z2] = zoneBox(zone);
+        const gap = Math.hypot(Math.max(x1 - s.x, 0, s.x - x2), Math.max(z1 - s.z, 0, s.z - z2));
+        if (gap < distance) { distance = gap; nearest = i; }
+      });
+      if (nearest < 0) return;
+      const [x1, z1, x2, z2] = zoneBox(fitted[nearest]);
+      fitted[nearest] = {
+        ...fitted[nearest],
+        bounds: [Math.min(x1, s.x1), Math.min(z1, s.z1), Math.max(x2, s.x2), Math.max(z2, s.z2)],
+      };
+    });
+
+  return fitted.some((zone) => !hasBox(zone) || isTop(zone)) ? fitted : null;
+}
+
+/**
+ * Buildings saved before roofs followed their rooms can have a roof floating beside the
+ * building or cutting through its top floor. Puts such roofs back over the top floor and
+ * leaves correct ones untouched.
+ */
+export function repairStoredRoofs(roofs, spaces) {
+  if (!Array.isArray(roofs) || roofs.length === 0) return null;
+  const zones = roofs.filter(hasBox);
+  if (zones.length !== roofs.length || spaces.length === 0) return roofs;
+  const normalized = spaces.map(normalizeSpace);
+  const topFloor = topFloorOf(normalized);
+  const topRooms = normalized.filter((s) => s.floor === topFloor);
+  const roofFloor = Math.max(...zones.map((z) => Number(z.floor) || topFloor));
+  const main = zones.filter((z) => (Number(z.floor) || topFloor) === roofFloor);
+  const boxes = main.map(zoneBox);
+  const from = [0, 1, 2, 3].map((i) => (i < 2 ? Math.min : Math.max)(...boxes.map((b) => b[i])));
+  const to = boxOf(topRooms);
+  const misplaced = topRooms.some((s) => !boxes.some((b) => centreInside(s, b)));
+  if (roofFloor === topFloor && !misplaced) return roofs;
+
+  const map = (v, a) => {
+    const size = from[a + 2] - from[a] || 1;
+    return Math.round((to[a] + ((v - from[a]) / size) * (to[a + 2] - to[a])) * 1000) / 1000;
+  };
+  return roofs.map((zone) => {
+    if (!main.includes(zone)) {
+      // A porch roof moved with the building, unless there is still a room under it.
+      const box = zoneBox(zone);
+      if (!misplaced || normalized.some((s) => s.floor === Number(zone.floor) && centreInside(s, box))) return zone;
+      const dx = (to[0] + to[2] - from[0] - from[2]) / 2;
+      const dz = (to[1] + to[3] - from[1] - from[3]) / 2;
+      return { ...zone, bounds: shiftBox(box, [0, 0, 0, 0], [dx, dz, dx, dz]) };
+    }
+    if (!misplaced) return { ...zone, floor: topFloor };
+    const [x1, z1, x2, z2] = zoneBox(zone);
+    return { ...zone, floor: topFloor, bounds: [map(x1, 0), map(z1, 1), map(x2, 0), map(z2, 1)] };
+  });
+}
+
+// The colour each roof finish shows; ribbed metal keeps the colour the roof already has.
+// Every roof shares one dark blue ribbed texture that multiplies its colour, so a clay red
+// would come out black. Dividing by the texture's own colour cancels that.
+const ROOF_TEXTURE_TONE = new THREE.Color("#334155");
+const throughRoofTexture = (hex) => {
+  const c = new THREE.Color(hex);
+  return new THREE.Color(c.r / ROOF_TEXTURE_TONE.r, c.g / ROOF_TEXTURE_TONE.g, c.b / ROOF_TEXTURE_TONE.b);
+};
+const ROOF_FINISH_COLORS = {
+  clay_tile: throughRoofTexture("#a65a40"),
+  concrete: throughRoofTexture("#9aa1a8"),
+  slate: throughRoofTexture("#3c4249"),
+};
+
 /**
  * Builds true whole-building Roof Geometries (Gable, Hip, Mono-Pitch Shed, or Flat Parapet).
  * Supports multi-zone roofs defined in `building.architecture.roofs` or automatically
@@ -1442,7 +1618,7 @@ export function compileBuildingRoofs(
   if (topFloorSpaces.length === 0) return [];
 
   const arch = building?.architecture || {};
-  let roofZones = Array.isArray(arch.roofs) && arch.roofs.length > 0 ? arch.roofs : null;
+  let roofZones = repairStoredRoofs(arch.roofs, normalizedAll);
 
   // If no explicit building-level roof array is provided, automatically synthesize
   // a unified roof zone covering the top floor's bounding envelope!
@@ -1519,10 +1695,10 @@ export function compileBuildingRoofs(
         alongX ? slopeLen : length + 0.08
       );
       if (alongX) {
-        planeA.rotateX(slopeAngle);
+        planeA.rotateX(-slopeAngle);
         planeA.translate(cx, baseY + 0.1 + pitchH / 2, cz - span / 4);
       } else {
-        planeA.rotateZ(-slopeAngle);
+        planeA.rotateZ(slopeAngle);
         planeA.translate(cx - span / 4, baseY + 0.1 + pitchH / 2, cz);
       }
       roofDeckGeos.push(planeA);
@@ -1533,10 +1709,10 @@ export function compileBuildingRoofs(
         alongX ? slopeLen : length + 0.08
       );
       if (alongX) {
-        planeB.rotateX(-slopeAngle);
+        planeB.rotateX(slopeAngle);
         planeB.translate(cx, baseY + 0.1 + pitchH / 2, cz + span / 4);
       } else {
-        planeB.rotateZ(slopeAngle);
+        planeB.rotateZ(-slopeAngle);
         planeB.translate(cx + span / 4, baseY + 0.1 + pitchH / 2, cz);
       }
       roofDeckGeos.push(planeB);
@@ -1698,7 +1874,7 @@ export function compileBuildingRoofs(
 
       // Raised Vertical Brick Pier Crowns (matches the taller dark brick piers in 106 Maple!)
       const brickSpaces = topFloorSpaces.filter(
-        (s) => s.material_type === "brick" || s.element_type === "stairwell"
+        (s) => isBrick(s) || s.element_type === "stairwell"
       );
       for (const bs of brickSpaces) {
         const crownH = bs.element_type === "stairwell" ? 1.35 : 1.05;
@@ -1708,10 +1884,12 @@ export function compileBuildingRoofs(
       }
     }
 
+    const material = zone.material || arch.roof_material || "metal_rib";
     compiledRoofs.push({
       id: `roof_zone_${idx}`,
       type: roofType,
-      color: zone.color || "#334155",
+      material,
+      color: ROOF_FINISH_COLORS[material] || zone.color || "#334155",
       roofDeckGeo: safeMergeGeometries(roofDeckGeos),
       parapetWallGeo: safeMergeGeometries(parapetWallGeos),
       trimGeo: safeMergeGeometries(trimGeos),

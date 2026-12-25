@@ -1,15 +1,11 @@
-import { Home, Building2, Settings, LogOut, ChevronRight, ChevronLeft, PanelLeft } from "lucide-react";
+import { ChevronRight, ChevronLeft } from "lucide-react";
 import { useUserProfile } from "@/hooks/useFirestore";
 
-export default function Sidebar({ user, activeView, setActiveView, onLogout, collapsed, onToggleCollapse }) {
+/** `items` come from AppShell: { id, label, icon, badge, isActive }. `user` is null in the demo. */
+export default function Sidebar({ user, items, activeView, setActiveView, collapsed, onToggleCollapse }) {
   const { profile } = useUserProfile(user?.uid);
-  const managerName = profile?.manager_name || user?.email?.split('@')[0] || "User";
+  const managerName = String(profile?.manager_name || user?.email?.split("@")[0] || "User");
   const initial = managerName.charAt(0).toUpperCase();
-  const navItems = [
-    { id: "dashboard",  label: "Dashboard",  icon: Home },
-    { id: "properties", label: "Properties", icon: Building2 },
-    { id: "settings",   label: "Settings",   icon: Settings },
-  ];
 
   const isDark = activeView === "3d_view";
 
@@ -75,20 +71,18 @@ export default function Sidebar({ user, activeView, setActiveView, onLogout, col
       </div>
 
       {/* Navigation */}
-      <nav className="flex-1 space-y-2 px-3 mt-3">
-        {navItems.map((item) => {
-          const isActive =
-            activeView === item.id ||
-            (item.id === "properties" && (activeView === "property_detail" || activeView === "3d_view"));
+      <nav aria-label="Main" className="flex-1 space-y-2 px-3 mt-3">
+        {items.map(({ isActive, ...item }) => {
           const Icon = item.icon;
           return (
             <button
               key={item.id}
               type="button"
               onClick={() => setActiveView(item.id)}
-              aria-label={item.label}
+              aria-label={item.badge ? `${item.label}, ${item.badge} new` : item.label}
+              aria-current={isActive ? "page" : undefined}
               title={collapsed ? item.label : undefined}
-              className={`flex w-full items-center rounded-[12px] transition active:scale-95 cursor-pointer text-[14px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2270b8] ${
+              className={`relative flex w-full items-center rounded-[12px] transition active:scale-95 cursor-pointer text-[14px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2270b8] ${
                 collapsed ? "justify-center px-0 py-3" : "gap-3 px-3.5 py-3"
               } ${
                 isActive
@@ -97,7 +91,7 @@ export default function Sidebar({ user, activeView, setActiveView, onLogout, col
                     : "bg-white text-[var(--color-blue-700)] shadow-sm border border-zinc-200/60"
                   : isDark
                   ? "text-zinc-400 hover:bg-white/5 hover:text-white border border-transparent"
-                  : "text-zinc-500 hover:bg-zinc-200/50 hover:text-zinc-900 border border-transparent"
+                  : "text-zinc-600 hover:bg-zinc-200/50 hover:text-zinc-900 border border-transparent"
               }`}
             >
               <Icon
@@ -113,13 +107,18 @@ export default function Sidebar({ user, activeView, setActiveView, onLogout, col
                 }`}
               />
               {!collapsed && <span className="whitespace-nowrap truncate transition-opacity duration-200">{item.label}</span>}
+              {!!item.badge && (
+                <span className={`rounded-full bg-[#0b3860] px-1.5 text-[11px] font-bold leading-[18px] text-white tabular-nums ${collapsed ? "absolute right-1 top-1" : "ml-auto"} ${isDark ? "border border-white/30" : ""}`}>
+                  {item.badge}
+                </span>
+              )}
             </button>
           );
         })}
       </nav>
 
-      {/* Footer / Profile */}
-      <div className={`p-2.5 mt-auto ${isDark ? "border-t border-white/10" : "border-t border-zinc-200"}`}>
+      {/* Footer / Profile. The demo has no account behind it. */}
+      {user && <div className={`p-2.5 mt-auto ${isDark ? "border-t border-white/10" : "border-t border-zinc-200"}`}>
         <button 
           type="button"
           onClick={() => setActiveView("settings")}
@@ -138,7 +137,7 @@ export default function Sidebar({ user, activeView, setActiveView, onLogout, col
             </div>
           )}
         </button>
-      </div>
+      </div>}
     </aside>
   );
 }
